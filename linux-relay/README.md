@@ -24,8 +24,9 @@ sudo apt update && sudo apt install -y adb python3-dbus python3-gi bluetooth git
 sudo systemctl start bluetooth
 bluetoothctl power on
 
-# 3. このリポジトリ（フォーク）を取得して中継フォルダへ
-git clone https://github.com/karuta88/musedive-android.git
+# 3. このリポジトリ（フォーク）の linux-relay ブランチを取得して中継フォルダへ
+#    （main ブランチには linux-relay フォルダがありません）
+git clone -b linux-relay https://github.com/karuta88/musedive-android.git
 cd musedive-android/linux-relay
 
 # 4. スマホを USB でつなぎ、スマホ側で USB デバッグを許可してから実行
@@ -60,6 +61,17 @@ chmod +x start.sh
 
 中継の待ち時間は最大 5 分です。Android 側はセットアップ画面を前面に最大 150 秒保ち、ソケットの読み取りタイムアウトは 3 分です。
 キャンセルや切断のあとは、両側ともやり直してください。
+
+## 2 台目のスマホ（家族など）
+
+スマホ 1 台ごとに、上の手順 1〜5 をもう一度行います。中継は 1 回に 1 台です。
+
+- 前のスマホで中継が終了してから USB を差し替え、`./start.sh` をもう一度実行して、そのスマホのシリアル番号を入力します。
+  同じ起動中のライブ USB なら、パッケージのインストールはやり直さなくてかまいません。
+- SDK トークンと Muse は**そのスマホを使う人のもの**を使います。本人が自分のアカウントで Muse Gadgets を開いてトークンをコピーし、
+  本人のスマホに貼り付けて、本人のスマホの Muse で MG-mac を追加します。
+  他人のトークンを使うと、そのスマホはトークンの持ち主の Muse に登録され、画面や音声もそちらの Muse に送られます。
+- ペアリングはスマホごとに新しく作られます。別のスマホのペアリングを使い回すと、2 台が Muse の登録を取り合います。
 
 ## エミュレータでの probe
 
