@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+# Copyright 2026 karuta88
+# SPDX-License-Identifier: Apache-2.0
+#
+# MuseDive setup relay for Linux (BlueZ).
+#
+# This is a Linux port of the macOS relay in ../mac-relay/Relay.swift of
+# MuseDive for Android (https://github.com/notef-neighbor/musedive-android,
+# Copyright notef, Apache-2.0). It mirrors the Swift version's behaviour:
+#
+#   * It bridges a TCP pipe (an `adb forward` to the phone's abstract socket
+#     "gg.neighbor.musedive.setup.v1") to a BLE GATT peripheral.
+#   * It contains NO cryptography and NEVER sees the SDK token. The phone
+#     performs the encrypted pairing itself; this relay only moves bytes.
+#
+# Pipe protocol (identical to the Swift version):
+#   * On connect the phone sends 4 bytes "MD01".
+#   * Phone -> relay frames: 2-byte big-endian length + payload (<= 160 bytes).
+#     Length 0 or 65535 means "finished"; the value is the pairing result
+#     (0 = success).
+#   * Relay -> phone frames: word(length) + word(limit) + payload, where
+#     limit = clamp(central's maximum update value length, 20, 160).
+#
+# BLE peripheral (BlueZ GATT server instead of CoreBluetooth):
+#   * Service  7fdd3d1c-38ea-46cf-8b46-314ecf5f240c
+#   * RX char  4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01 (write, write-without-response)
+#   * TX char  d75dc4ca-7b2b-4e9c-8f0a-1d2e3f4a5b6c (read, notify)
+#   * Advertises the service UUID with local name "MG-mac".
+#   * Single owner: the first central that writes (or, failing that, reads)
+#     owns the session. Advertising stops on the first subscribe.
+#   * Overall timeout: 300 seconds.
+#
+# Known differences from CoreBluetooth (see README.md for details):
+#   * StartNotify/StopNotify do not carry a device identity in BlueZ, so
+#     subscription ownership cannot be checked per-device; write/read
+#     ownership (which does carry the device path) is enforced exactly.
+#   * CoreBluetooth reports when the controller is ready for the next
+#     notification; BlueZ has no such callback for PropertiesChanged-based
+#     notifications, so notifications are paced with a small timer.
+#   * The central's maximum update value length is taken from the BlueZ
+#     WriteValue "mtu" option when present, otherwise the safe minimum 20.
+
+import json
+import os
+import signal
+import socket
+import sys
+import threading
+import time
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+BLUEZ_SERVICE = "org.bluez"
+GATT_MANAGER_IFACE = "org.bluez.GattManager1"
+ADV_MANAGER_IFACE = "org.bluez.LEAdvertisingManager1"
+GATT_SERVICE_IFACE = "org.bluez.GattService1"
+GATT_CHRC_IFACE = "org.bluez.GattCharacteristic1"
+ADV_IFACE = "org.bluez.LEAdvertisement1"
+DBUS_PROP_IFACE = "org.freedesktop.DBus.Properties"
+DBUS_OM_IFACE = "org.freedesktop.DBus.ObjectManager"
+
+APP_PATH = "/io/github/karuta88/musediverelay"
+SERVICE_PATH = APP_PATH + "/service0"
+RX_PATH = SERVICE_PATH + "/char0"
+TX_PATH = SERVICE_PATH + "/char1"
+ADV_PATH = APP_PATH + "/advertisement0"
+
+SERVICE_UUID = "7fdd3d1c-38ea-46cf-8b46-314ecf5f240c"
+RX_UUID = "4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01"
+TX_UUID = "d75dc4ca-7b2b-4e9c-8f0a-1d2e3f4a5b6c"
+LOCAL_NAME = "MG-mac"
+
+MAX_WRITE = 8192          # maximum reassembled prepared/long write (Swift: 8192)
+MAX_QUEUE = 512           # maximum queued notifications (Swift: 512)
+MAX_FRAME = 160           # maximum pipe payload per frame (Swift: 160)
+TIMEOUT_SECONDS = 300     # overall timeout (Swift: alarm(300))
+NOTIFY_PACE_MS = 10       # pacing between notifications (no BlueZ backpressure signal)
+PARTIAL_FLUSH_MS = 100    # debounce for partial (offset) writes without prepare
+
+
+def word(value):
+    """2-byte big-endian word, as in the Swift relay."""
+    return bytes([(value >> 8) & 0xFF, value & 0xFF])
+
+
+def clamp_limit(limit):
+    return min(160, max(20, int(limit)))
+
+
+def fail(message):
+    sys.stderr.write(message + "\n")
+    sys.stderr.flush()
+    raise SystemExit(1)
+
+
+# --------------------------------------------------------------------------
+# D-Bus error types mirroring the ATT results used by the Swift relay.
+# --------------------------------------------------------------------------
+
+class NotPermittedException(dbus.exceptions.DBusException):
+    _dbus_error_name = "org.bluez.Error.NotPermitted"
+
+
+class InvalidOffsetException(dbus.exceptions.DBusException):
+    _dbus_error_name = "org.bluez.Error.InvalidOffset"
+
+
+class InvalidValueLengthException(dbus.exceptions.DBusException):
+    _dbus_error_name = "org.bluez.Error.InvalidValueLength"
+
+
+class FailedException(dbus.exceptions.DBusException):
+    _dbus_error_name = "org.bluez.Error.Failed"
+
+
+# --------------------------------------------------------------------------
+# TCP pipe to the phone (through `adb forward`).
+# --------------------------------------------------------------------------
+
+class Pipe:
+    def __init__(self, sock):
+        self.sock = sock
+
+    @staticmethod
+    def connect(port):
+        """Connect and check the "MD01" greeting. Returns None on failure."""
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        except OSError:
+            return None
+        pipe = Pipe(sock)
+        if pipe.read_exact(4) != b"MD01":
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return None
+        sock.settimeout(None)
+        return pipe
+
+    def read_exact(self, count):
+        data = bytearray()
+        while len(data) < count:
+            try:
+                part = self.sock.recv(count - len(data))
+            except OSError:
+                return None
+            if not part:
+                return None
+            data += part
+        return bytes(data)
+
+    def next_word(self):
+        data = self.read_exact(2)
+        if data is None:
+            return None
+        return data[0] * 256 + data[1]
+
+    def send(self, data):
+        try:
+            self.sock.sendall(data)
+        except OSError:
+            fail("USB disconnected.")
+
+    def write(self, data, limit):
+        self.send(word(len(data)) + word(clamp_limit(limit)) + data)
+
+    def probe(self):
+        """--probe mode: same exchange as the Swift relay's probe()."""
+        self.send(word(0))
+        self.write(b'{"action":"get_device_info"}', 20)
+        body = bytearray()
+        for index in range(255):
+            size = self.next_word()
+            if size is None or not (4 <= size <= 20):
+                fail("Invalid response.")
+            data = self.read_exact(size)
+            if data is None or data[0] != 254 or data[1] != index:
+                fail("Invalid response.")
+            body += data[3:]
+            if index + 1 == data[2]:
+                try:
+                    info = json.loads(bytes(body).decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    fail("Invalid device info.")
+                if not isinstance(info, dict) or info.get("type") != "device_info" \
+                        or "sdk_token" in info:
+                    fail("Invalid device info.")
+                print("Relay discovery passed.")
+                return
+        fail("Too many packets.")
+
+
+# --------------------------------------------------------------------------
+# BlueZ GATT application objects.
+# --------------------------------------------------------------------------
+
+class Application(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, APP_PATH)
+        self.services = []
+
+    def add_service(self, service):
+        self.services.append(service)
+
+    @dbus.service.method(DBUS_OM_IFACE, out_signature="a{oa{sa{sv}}}")
+    def GetManagedObjects(self):
+        response = {}
+        for service in self.services:
+            response[service.get_path()] = service.get_properties()
+            for characteristic in service.characteristics:
+                response[characteristic.get_path()] = characteristic.get_properties()
+        return response
+
+
+class Service(dbus.service.Object):
+    def __init__(self, bus, path, uuid, primary=True):
+        super().__init__(bus, path)
+        self.uuid = uuid
+        self.primary = primary
+        self.characteristics = []
+
+    def add_characteristic(self, characteristic):
+        self.characteristics.append(characteristic)
+
+    def get_properties(self):
+        return {
+            GATT_SERVICE_IFACE: {
+                "UUID": dbus.String(self.uuid),
+                "Primary": dbus.Boolean(self.primary),
+                "Includes": dbus.Array([], signature="o"),
+            }
+        }
+
+    @dbus.service.method(DBUS_PROP_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface_name):
+        if interface_name != GATT_SERVICE_IFACE:
+            raise dbus.exceptions.DBusException(
+                "Unknown interface", name="org.freedesktop.DBus.Error.UnknownInterface")
+        return self.get_properties()[GATT_SERVICE_IFACE]
+
+    @dbus.service.method(DBUS_PROP_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface_name, property_name):
+        props = self.GetAll(interface_name)
+        if property_name not in props:
+            raise dbus.exceptions.DBusException(
+                "Unknown property", name="org.freedesktop.DBus.Error.UnknownProperty")
+        return props[property_name]
+
+
+class Characteristic(dbus.service.Object):
+    def __init__(self, bus, path, uuid, flags, service_path):
+        super().__init__(bus, path)
+        self.uuid = uuid
+        self.flags = flags
+        self.service_path = service_path
+        self.value = bytearray()
+        self.notifying = False
+
+    def get_properties(self):
+        return {
+            GATT_CHRC_IFACE: {
+                "Service": dbus.ObjectPath(self.service_path),
+                "UUID": dbus.String(self.uuid),
+                "Flags": dbus.Array(self.flags, signature="s"),
+                "Value": dbus.Array(self.value, signature="y"),
+                "Notifying": dbus.Boolean(self.notifying),
+            }
+        }
+
+    @dbus.service.signal(DBUS_PROP_IFACE, signature="sa{sv}as")
+    def PropertiesChanged(self, interface_name, changed, invalidated):
+        pass
+
+    @dbus.service.method(DBUS_PROP_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface_name):
+        if interface_name != GATT_CHRC_IFACE:
+            raise dbus.exceptions.DBusException(
+                "Unknown interface", name="org.freedesktop.DBus.Error.UnknownInterface")
+        return self.get_properties()[GATT_CHRC_IFACE]
+
+    @dbus.service.method(DBUS_PROP_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface_name, property_name):
+        props = self.GetAll(interface_name)
+        if property_name not in props:
+            raise dbus.exceptions.DBusException(
+                "Unknown property", name="org.freedesktop.DBus.Error.UnknownProperty")
+        return props[property_name]
+
+    def set_value_and_notify(self, data):
+        self.value = bytearray(data)
+        self.PropertiesChanged(
+            GATT_CHRC_IFACE,
+            {"Value": dbus.Array(self.value, signature="y")},
+            [],
+        )
+
+
+class RxCharacteristic(Characteristic):
+    """Central -> relay -> phone. Write / write-without-response.
+
+    Prepared writes are authorized chunk by chunk ('prepare-authorize'):
+    each chunk is validated against the reassembly buffer (offset 0 starts a
+    new value, offset == buffered length appends, anything else is an invalid
+    offset) but nothing is forwarded; bluetoothd reassembles the queue and
+    delivers the complete value in a final WriteValue when the central sends
+    Execute Write, and only that complete value is forwarded to the phone.
+    Plain partial writes (offset option without prepare) are reassembled the
+    same way and flushed after a short debounce.
+    """
+
+    def __init__(self, bus, relay):
+        super().__init__(bus, RX_PATH, RX_UUID,
+                         ["write", "write-without-response", "prepare-authorize"],
+                         SERVICE_PATH)
+        self.relay = relay
+        self.buffer = bytearray()
+        self.flush_source = None
+
+    def _assemble(self, data, offset):
+        if offset == 0:
+            assembled = bytearray(data)
+        elif offset == len(self.buffer):
+            assembled = self.buffer + bytearray(data)
+        else:
+            raise InvalidOffsetException("Write offset does not continue the pending value.")
+        if len(assembled) > MAX_WRITE:
+            raise InvalidValueLengthException("Write exceeds %d bytes." % MAX_WRITE)
+        self.buffer = assembled
+
+    def _check_owner(self, device):
+        owner = self.relay.owner
+        if owner is not None and device and device != owner:
+            raise NotPermittedException("Another central owns this session.")
+
+    def _flush_partial(self):
+        self.flush_source = None
+        if self.buffer:
+            data = bytes(self.buffer)
+            self.buffer = bytearray()
+            # No MTU is known for a debounce-flushed partial write; the
+            # minimum limit (20) is always safe for the phone to reassemble.
+            self.relay.forward_write(data, 20)
+        return False
+
+    @dbus.service.method(GATT_CHRC_IFACE, in_signature="aya{sv}")
+    def WriteValue(self, value, options):
+        data = bytes(bytearray(value))
+        device = str(options.get("device", ""))
+        offset = int(options.get("offset", 0))
+        prepare = bool(options.get("prepare-authorize", False))
+
+        if not data:
+            raise NotPermittedException("Empty write.")
+        self._check_owner(device)
+
+        if prepare:
+            # Authorization only: validate and buffer, forward nothing.
+            self._assemble(data, offset)
+            return
+
+        if offset:
+            # Partial write without prepare: reassemble and debounce-flush.
+            self._assemble(data, offset)
+            if device:
+                self.relay.owner = device
+            if self.flush_source is not None:
+                GLib.source_remove(self.flush_source)
+            self.flush_source = GLib.timeout_add(PARTIAL_FLUSH_MS, self._flush_partial)
+            return
+
+        # A complete value: a simple write, or the reassembled value that
+        # bluetoothd delivers on Execute Write after prepared writes.
+        if len(data) > MAX_WRITE:
+            raise InvalidValueLengthException("Write exceeds %d bytes." % MAX_WRITE)
+        self.buffer = bytearray()
+        if device:
+            self.relay.owner = device
+        limit = options.get("mtu", 20)
+        self.relay.forward_write(data, int(limit))
+
+
+class TxCharacteristic(Characteristic):
+    """Relay -> central. Read / notify. Holds the last notified value."""
+
+    def __init__(self, bus, relay):
+        super().__init__(bus, TX_PATH, TX_UUID, ["read", "notify"], SERVICE_PATH)
+        self.relay = relay
+
+    @dbus.service.method(GATT_CHRC_IFACE, in_signature="a{sv}", out_signature="ay")
+    def ReadValue(self, options):
+        device = str(options.get("device", ""))
+        offset = int(options.get("offset", 0))
+        owner = self.relay.owner
+        # The Swift relay only serves reads to the owning central; before any
+        # write there is no owner and reads are refused.
+        if owner is None or (device and device != owner):
+            raise NotPermittedException("Read not permitted.")
+        last = self.relay.last
+        if offset > len(last):
+            raise NotPermittedException("Read offset beyond the last value.")
+        return dbus.Array(last[offset:], signature="y")
+
+    @dbus.service.method(GATT_CHRC_IFACE)
+    def StartNotify(self):
+        if self.notifying:
+            return
+        self.notifying = True
+        self.relay.on_subscribe()
+
+    @dbus.service.method(GATT_CHRC_IFACE)
+    def StopNotify(self):
+        if not self.notifying:
+            return
+        self.notifying = False
+        self.relay.on_unsubscribe()
+
+
+class Advertisement(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, ADV_PATH)
+
+    def get_properties(self):
+        return {
+            ADV_IFACE: {
+                "Type": dbus.String("peripheral"),
+                "ServiceUUIDs": dbus.Array([SERVICE_UUID], signature="s"),
+                "LocalName": dbus.String(LOCAL_NAME),
+            }
+        }
+
+    @dbus.service.method(DBUS_PROP_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface_name):
+        if interface_name != ADV_IFACE:
+            raise dbus.exceptions.DBusException(
+                "Unknown interface", name="org.freedesktop.DBus.Error.UnknownInterface")
+        return self.get_properties()[ADV_IFACE]
+
+    @dbus.service.method(DBUS_PROP_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface_name, property_name):
+        props = self.GetAll(interface_name)
+        if property_name not in props:
+            raise dbus.exceptions.DBusException(
+                "Unknown property", name="org.freedesktop.DBus.Error.UnknownProperty")
+        return props[property_name]
+
+    @dbus.service.method(ADV_IFACE)
+    def Release(self):
+        pass
+
+
+# --------------------------------------------------------------------------
+# Relay state machine (the Swift `Relay` class).
+# --------------------------------------------------------------------------
+
+class Relay:
+    def __init__(self, bus, pipe, adapter_path):
+        self.bus = bus
+        self.pipe = pipe
+        self.adapter_path = adapter_path
+        self.owner = None            # D-Bus device path of the owning central
+        self.subscribed = False
+        self.queue = []              # pending notification payloads
+        self.last = bytearray()      # last notified value (served to TX reads)
+        self.result = None           # pairing result once the phone finishes
+        self.exit_code = 0
+        self.mainloop = None
+        self.advertising = False
+        self._pace_source = None
+        self._finish_scheduled = False
+
+        self.app = Application(bus)
+        service = Service(bus, SERVICE_PATH, SERVICE_UUID)
+        self.rx = RxCharacteristic(bus, self)
+        self.tx = TxCharacteristic(bus, self)
+        service.add_characteristic(self.rx)
+        service.add_characteristic(self.tx)
+        self.app.add_service(service)
+        self.advertisement = Advertisement(bus)
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def start(self):
+        adapter = self.bus.get_object(BLUEZ_SERVICE, self.adapter_path)
+        gatt_manager = dbus.Interface(adapter, GATT_MANAGER_IFACE)
+        gatt_manager.RegisterApplication(
+            self.app.get_path(), {},
+            reply_handler=self._on_app_registered,
+            error_handler=lambda e: self._fail_from_main("Cannot publish setup service."))
+        reader = threading.Thread(target=self._pipe_reader, daemon=True)
+        reader.start()
+
+    def _on_app_registered(self):
+        adapter = self.bus.get_object(BLUEZ_SERVICE, self.adapter_path)
+        adv_manager = dbus.Interface(adapter, ADV_MANAGER_IFACE)
+        adv_manager.RegisterAdvertisement(
+            self.advertisement.get_path(), {},
+            reply_handler=self._on_adv_registered,
+            error_handler=lambda e: self._fail_from_main("Cannot advertise."))
+
+    def _on_adv_registered(self):
+        self.advertising = True
+        # Same signal the Swift relay sends when advertising starts: one
+        # zero word tells MuseDive the relay is up.
+        self.pipe.send(word(0))
+        print("Open Muse on this Android phone and add MG-mac. Keep USB connected.")
+        sys.stdout.flush()
+
+    def finish(self, code):
+        self.exit_code = code
+        if self.mainloop is not None:
+            self.mainloop.quit()
+
+    def _fail_from_main(self, message):
+        sys.stderr.write(message + "\n")
+        sys.stderr.flush()
+        self.finish(1)
+
+    # -- pipe side -----------------------------------------------------------
+
+    def _pipe_reader(self):
+        while True:
+            size = self.pipe.next_word()
+            if size is None:
+                GLib.idle_add(self._fail_from_main, "Android closed the setup window.")
+                return
+            if size == 0 or size == 65535:
+                GLib.idle_add(self._on_result, size)
+                return
+            if size > MAX_FRAME:
+                GLib.idle_add(self._fail_from_main, "Android closed the setup window.")
+                return
+            data = self.pipe.read_exact(size)
+            if data is None:
+                GLib.idle_add(self._fail_from_main, "Android closed the setup window.")
+                return
+            GLib.idle_add(self._enqueue, data)
+
+    def _enqueue(self, data):
+        if len(self.queue) >= MAX_QUEUE:
+            self._fail_from_main("Notification queue full.")
+            return False
+        self.queue.append(data)
+        self.drain()
+        return False
+
+    def _on_result(self, size):
+        self.result = size
+        self.drain()
+        return False
+
+    def forward_write(self, data, limit):
+        # Runs in the main loop (called from WriteValue).
+        self.pipe.write(data, limit)
+
+    # -- BLE side ------------------------------------------------------------
+
+    def on_subscribe(self):
+        # BlueZ does not report which device subscribed; ownership is
+        # enforced on reads/writes, which do carry the device path.
+        self.subscribed = True
+        if self.advertising:
+            self.advertising = False
+            try:
+                adapter = self.bus.get_object(BLUEZ_SERVICE, self.adapter_path)
+                adv_manager = dbus.Interface(adapter, ADV_MANAGER_IFACE)
+                adv_manager.UnregisterAdvertisement(self.advertisement.get_path())
+            except dbus.exceptions.DBusException:
+                pass
+        self.drain()
+
+    def on_unsubscribe(self):
+        self.subscribed = False
+        if self.result is not None:
+            self.finish(0 if self.result == 0 else 1)
+        else:
+            self._fail_from_main("Muse disconnected. Restart pairing to try again.")
+
+    def drain(self):
+        if not self.subscribed or self._pace_source is not None:
+            self._maybe_finish()
+            return
+        if not self.queue:
+            self._maybe_finish()
+            return
+        data = self.queue.pop(0)
+        self.last = bytearray(data)
+        self.tx.set_value_and_notify(data)
+        if self.queue:
+            # CoreBluetooth calls back when it is ready for the next value;
+            # BlueZ gives no such signal for PropertiesChanged notifications,
+            # so pace the queue with a short timer instead.
+            self._pace_source = GLib.timeout_add(NOTIFY_PACE_MS, self._drain_step)
+        else:
+            self._maybe_finish()
+
+    def _drain_step(self):
+        self._pace_source = None
+        self.drain()
+        return False
+
+    def _maybe_finish(self):
+        if self.result is not None and not self.queue and not self._finish_scheduled:
+            self._finish_scheduled = True
+            GLib.timeout_add_seconds(2, self._finish_with_result)
+
+    def _finish_with_result(self):
+        self.finish(0 if self.result == 0 else 1)
+        return False
+
+
+# --------------------------------------------------------------------------
+# Setup helpers and main.
+# --------------------------------------------------------------------------
+
+def find_adapter(bus):
+    manager = dbus.Interface(bus.get_object(BLUEZ_SERVICE, "/"), DBUS_OM_IFACE)
+    objects = manager.GetManagedObjects()
+    for path, interfaces in objects.items():
+        if GATT_MANAGER_IFACE in interfaces and ADV_MANAGER_IFACE in interfaces:
+            return path
+    return None
+
+
+def ensure_powered(bus, adapter_path):
+    props = dbus.Interface(bus.get_object(BLUEZ_SERVICE, adapter_path), DBUS_PROP_IFACE)
+    try:
+        powered = props.Get("org.bluez.Adapter1", "Powered")
+    except dbus.exceptions.DBusException:
+        return False
+    if powered:
+        return True
+    try:
+        props.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True))
+    except dbus.exceptions.DBusException:
+        return False
+    return True
+
+
+def main(argv):
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+    def _alarm(signum, frame):
+        sys.stderr.write("Timed out.\n")
+        os._exit(1)
+
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.alarm(TIMEOUT_SECONDS)
+
+    args = [a for a in argv[1:] if a != ""]
+    if not args:
+        fail("Missing forwarded port.")
+    try:
+        port = int(args[0])
+    except ValueError:
+        fail("Missing forwarded port.")
+    probe_mode = "--probe" in args[1:]
+
+    print("Waiting for MuseDive on Android…")
+    sys.stdout.flush()
+    deadline = time.monotonic() + TIMEOUT_SECONDS
+    pipe = None
+    while pipe is None:
+        pipe = Pipe.connect(port)
+        if pipe is None:
+            if time.monotonic() > deadline:
+                fail("Timed out waiting for MuseDive.")
+            time.sleep(0.4)
+
+    if probe_mode:
+        pipe.probe()
+        return 0
+
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    try:
+        bus = dbus.SystemBus()
+    except dbus.exceptions.DBusException:
+        fail("Cannot reach the system D-Bus (is bluetoothd running?).")
+
+    adapter_path = find_adapter(bus)
+    if adapter_path is None:
+        fail("No Bluetooth adapter with GATT and LE advertising support was found.")
+    if not ensure_powered(bus, adapter_path):
+        fail("Enable Bluetooth and allow Bluetooth access on this computer.")
+
+    relay = Relay(bus, pipe, adapter_path)
+    mainloop = GLib.MainLoop()
+    relay.mainloop = mainloop
+
+    def _on_timeout():
+        relay._fail_from_main("Timed out.")
+        return False
+
+    # The SIGALRM above covers the connect phase; this GLib timer is the
+    # in-main-loop equivalent of the Swift relay's alarm(300).
+    GLib.timeout_add_seconds(TIMEOUT_SECONDS, _on_timeout)
+    relay.start()
+    mainloop.run()
+    return relay.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
