@@ -73,12 +73,24 @@ ANDROID_SERIAL=emulator-5556 ./start.sh --probe
 
 成功すると `Relay discovery passed.` と表示されます。
 
+## アダプタの確認（btmgmt info は不要）
+
+中継は起動するとすぐ、スマホを待つ前に Bluetooth アダプタを確認します。
+`btmgmt info` の「supported settings」に `advertising` があるかどうかと同じ情報を、BlueZ の `Adapter1.Roles`（`peripheral` があるか）から読んでいます。
+対応していなければ、その理由を表示して止まります。手動で確かめたい場合は、Ubuntu のターミナルで `bluetooth` サービスを起動したあとに次を実行してください。
+
+```sh
+sudo btmgmt info    # supported settings に le と advertising があれば使えます
+```
+
 ## Mac 版（CoreBluetooth）との違い
 
 BlueZ の D-Bus API に合わせたため、Mac 版と完全には同じにならない点があります。
 
-- **通知のフロー制御**: CoreBluetooth は「次を送ってよい」タイミングを教えてくれますが、BlueZ の PropertiesChanged 方式の通知には相当する合図がありません。そのため通知キューは短いタイマ（10 ミリ秒間隔）で小出しにします。
-- **購読した端末の特定**: BlueZ の StartNotify / StopNotify には接続元端末の情報が含まれません。所有者（最初に書き込んだ端末）の判定は、端末パスが渡ってくる読み取り・書き込みでは Mac 版どおり厳密に行いますが、購読の開始・終了そのものでは端末を区別できません。また bluetoothd は最後の購読者がいなくなったときにしか StopNotify を呼ばないため、所有者の切断は `org.bluez.Device1` の `Connected` でも監視しています。
+- **通知のフロー制御**: CoreBluetooth は「次を送ってよい」タイミングを教えてくれますが、BlueZ には相当する合図がありません。そのため通知キューは短いタイマ（10 ミリ秒間隔）で小出しにします。
+- **購読した端末の特定**: TX 特性に `NotifyAcquired` を持たせているので、bluetoothd は購読時に StartNotify ではなく `AcquireNotify` を呼び、購読した端末のパスと MTU を渡してきます。最初に購読（または書き込み）した端末を所有者とし、ほかの端末の購読は `org.bluez.Error.Failed` で断ります（このエラーなら bluetoothd は StartNotify に切り替えません）。所有者が購読をやめたり切断したりすると bluetoothd が通知用ソケットを閉じるので、Mac 版の didUnsubscribeFrom と同じく端末ごとに検知できます。
+- **通知の宛先**: bluetoothd は通知を「通知を有効にした全端末」に送ります。そのため、断った 2 台目の端末にも（暗号化済みの）通知パケットは届きます。Mac 版は所有者だけに送れるので、ここは BlueZ の仕様上そろえられません。
+- **フォールバック**: AcquireNotify の応答が使えなかった場合、bluetoothd は StartNotify に切り替えます。その場合は購読した端末が分からないので、所有者の切断は `org.bluez.Device1` の `Connected` で監視します。
 - **書き込みの再組み立て**: prepared write（分割書き込み）は bluetoothd が自分でキューに貯めて連結し、Execute Write のときに完成値を1回の WriteValue で渡してくるので、それをそのまま転送します。RX 特性に `authorize` フラグは付けません（付けると最初のチャンクで空の値の WriteValue が来ます。また `prepare-authorize` はフラグ名として存在せず、付けるとサービス登録自体が失敗します）。連結されずにオフセット付きで届いた書き込みだけは、続きかどうかを検証したうえで短いデバウンス（100 ミリ秒）のあとにまとめて転送します。
 - **MTU の扱い**: スマホへ渡す上限値（limit）は、BlueZ の WriteValue オプション `mtu`（交換済みの ATT MTU）から 3 を引いた値です。通知 1 回に載るのは ATT MTU − 3 バイトで、bluetoothd はそれを超える値を黙って切り詰めるためです（Mac 版の maximumUpdateValueLength と同じ値）。`mtu` がなければ安全側の最小値 20 を使います。
 - **広告フラグ**: CoreBluetooth は常に LE General Discoverable として広告しますが、BlueZ はアダプタ自体が「検出可能」のときしかそのフラグを付けません。そのため広告に `Discoverable: true` を明示しています。

@@ -31,19 +31,20 @@
 #   * RX char  4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01 (write, write-without-response)
 #   * TX char  d75dc4ca-7b2b-4e9c-8f0a-1d2e3f4a5b6c (read, notify)
 #   * Advertises the service UUID with local name "MG-mac".
-#   * Single owner: the first central that writes owns the session.
-#     Advertising stops on the first subscribe. The owner's disconnect is
-#     also watched through org.bluez.Device1.Connected, because bluetoothd
-#     only calls StopNotify when the last subscriber goes away.
+#   * Single owner: the first central that subscribes or writes owns the
+#     session. Subscriptions go through AcquireNotify, which names the
+#     subscribing device; other centrals are refused, and bluetoothd closes
+#     the owner's notify socket when it unsubscribes or disconnects.
+#     Advertising stops on the first subscribe.
 #   * Overall timeout: 300 seconds.
 #
 # Known differences from CoreBluetooth (see README.md for details):
-#   * StartNotify/StopNotify do not carry a device identity in BlueZ, so
-#     subscription ownership cannot be checked per-device; write/read
-#     ownership (which does carry the device path) is enforced exactly.
+#   * bluetoothd sends every notification to all centrals that enabled
+#     notifications, so a refused second central still receives the
+#     (encrypted) packets; CoreBluetooth can target the owner alone.
 #   * CoreBluetooth reports when the controller is ready for the next
-#     notification; BlueZ has no such callback for PropertiesChanged-based
-#     notifications, so notifications are paced with a small timer.
+#     notification; BlueZ has no such callback, so notifications are paced
+#     with a small timer.
 #   * The central's maximum update value length is the BlueZ WriteValue
 #     "mtu" option (the exchanged ATT MTU) minus 3 when present, otherwise
 #     the safe minimum 20.
@@ -72,6 +73,7 @@ GATT_SERVICE_IFACE = "org.bluez.GattService1"
 GATT_CHRC_IFACE = "org.bluez.GattCharacteristic1"
 ADV_IFACE = "org.bluez.LEAdvertisement1"
 DEVICE_IFACE = "org.bluez.Device1"
+ADAPTER_IFACE = "org.bluez.Adapter1"
 DBUS_PROP_IFACE = "org.freedesktop.DBus.Properties"
 DBUS_OM_IFACE = "org.freedesktop.DBus.ObjectManager"
 
@@ -343,14 +345,6 @@ class Characteristic(BluezObject):
                 "Unknown property", name="org.freedesktop.DBus.Error.UnknownProperty")
         return props[property_name]
 
-    def set_value_and_notify(self, data):
-        self.value = bytearray(data)
-        self.PropertiesChanged(
-            GATT_CHRC_IFACE,
-            {"Value": dbus.Array(self.value, signature="y")},
-            [],
-        )
-
 
 class RxCharacteristic(Characteristic):
     """Central -> relay -> phone. Write / write-without-response.
@@ -436,11 +430,89 @@ class RxCharacteristic(Characteristic):
 
 
 class TxCharacteristic(Characteristic):
-    """Relay -> central. Read / notify. Holds the last notified value."""
+    """Relay -> central. Read / notify. Holds the last notified value.
+
+    Notifications use AcquireNotify: because the NotifyAcquired property is
+    present, bluetoothd calls AcquireNotify (not StartNotify) when a central
+    enables notifications, passing that central's device path and MTU, and
+    hands over one end of a SOCK_SEQPACKET pair. Each packet written to it
+    becomes one notification. bluetoothd closes its end when that central
+    unsubscribes or disconnects, which is the per-central equivalent of
+    CoreBluetooth's didUnsubscribeFrom.
+
+    StartNotify / StopNotify stay as a fallback: bluetoothd uses them if the
+    AcquireNotify reply is unusable.
+    """
 
     def __init__(self, bus, relay):
         super().__init__(bus, TX_PATH, TX_UUID, ["read", "notify"], SERVICE_PATH)
         self.relay = relay
+        self.notify_sock = None      # our end of the AcquireNotify pair
+        self._notify_watch = None
+
+    def get_properties(self):
+        props = super().get_properties()
+        # Only the presence of this property matters to bluetoothd.
+        props[GATT_CHRC_IFACE]["NotifyAcquired"] = dbus.Boolean(self.notify_sock is not None)
+        return props
+
+    def send_notification(self, data):
+        """Notify the subscribed central. False means try again later."""
+        self.value = bytearray(data)
+        if self.notify_sock is None:
+            # StartNotify fallback: a Value change is a notification.
+            self.PropertiesChanged(
+                GATT_CHRC_IFACE, {"Value": dbus.Array(self.value, signature="y")}, [])
+            return True
+        try:
+            self.notify_sock.send(data)
+        except BlockingIOError:
+            return False             # socket buffer full: retry after the pace timer
+        except OSError:
+            return False             # closed: the watch reports the unsubscribe
+        return True
+
+    @dbus.service.method(GATT_CHRC_IFACE, in_signature="a{sv}", out_signature="hq")
+    def AcquireNotify(self, options):
+        device = str(options.get("device", ""))
+        mtu = int(options.get("mtu", 23))
+        # org.bluez.Error.Failed is the one error after which bluetoothd
+        # neither retries nor falls back to StartNotify.
+        if self.notify_sock is not None or not self.relay.accept_subscriber(device):
+            raise FailedException("Another central owns this session.")
+        mine, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        mine.setblocking(False)
+        handle = dbus.types.UnixFd(theirs)   # dup()s the descriptor
+        theirs.close()                       # so bluetoothd holds the only copy
+        self.notify_sock = mine
+        self.notifying = True
+        # bluetoothd never writes to this socket: readable means EOF.
+        self._notify_watch = GLib.io_add_watch(
+            mine.fileno(), GLib.PRIORITY_DEFAULT,
+            GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._on_notify_closed)
+        # Run after the reply has been sent, as the subscribe callback does
+        # D-Bus calls of its own.
+        GLib.idle_add(self._subscribed)
+        return handle, dbus.UInt16(mtu)
+
+    def _subscribed(self):
+        self.relay.on_subscribe()
+        return False
+
+    def _on_notify_closed(self, fd, condition):
+        try:
+            if self.notify_sock.recv(1):
+                return True          # unexpected data from bluetoothd: ignore
+        except BlockingIOError:
+            return True
+        except OSError:
+            pass
+        self.notify_sock.close()
+        self.notify_sock = None
+        self._notify_watch = None
+        self.notifying = False
+        self.relay.on_unsubscribe()
+        return False
 
     @dbus.service.method(GATT_CHRC_IFACE, in_signature="a{sv}", out_signature="ay")
     def ReadValue(self, options):
@@ -548,7 +620,8 @@ class Relay:
         gatt_manager.RegisterApplication(
             self.app.get_path(), {},
             reply_handler=self._on_app_registered,
-            error_handler=lambda e: self._fail_from_main("Cannot publish setup service."))
+            error_handler=lambda e: self._fail_from_main(
+                "Cannot publish setup service (%s)." % bluez_error(e)))
         reader = threading.Thread(target=self._pipe_reader, daemon=True)
         reader.start()
 
@@ -558,7 +631,8 @@ class Relay:
         adv_manager.RegisterAdvertisement(
             self.advertisement.get_path(), {},
             reply_handler=self._on_adv_registered,
-            error_handler=lambda e: self._fail_from_main("Cannot advertise."))
+            error_handler=lambda e: self._fail_from_main(
+                "Cannot advertise (%s)." % bluez_error(e)))
 
     def _on_adv_registered(self):
         self.advertising = True
@@ -625,15 +699,22 @@ class Relay:
 
     # -- BLE side ------------------------------------------------------------
 
+    def accept_subscriber(self, device):
+        """Swift: the first central to subscribe (or write) owns the session."""
+        if self.owner is not None and device and device != self.owner:
+            return False
+        self.set_owner(device)
+        return True
+
     def set_owner(self, device):
-        """Record the first writing central and watch for its disconnect."""
+        """Record the owning central and watch for its disconnect."""
         if not device or self.owner is not None:
             return
         self.owner = device
-        # bluetoothd calls StopNotify only when the *last* subscriber leaves,
-        # so a second subscribed central would hide the owner's disconnect.
-        # Device1.Connected is per device, like CoreBluetooth's per-central
-        # didUnsubscribeFrom.
+        # The AcquireNotify socket already reports the owner's unsubscribe
+        # and disconnect. Device1.Connected covers the StartNotify fallback,
+        # where bluetoothd calls StopNotify only when the *last* subscriber
+        # leaves.
         self._owner_watch = self.bus.add_signal_receiver(
             self._on_owner_properties,
             signal_name="PropertiesChanged",
@@ -654,8 +735,9 @@ class Relay:
             self._fail_from_main("Muse disconnected. Restart pairing to try again.")
 
     def on_subscribe(self):
-        # BlueZ does not report which device subscribed; ownership is
-        # enforced on reads/writes, which do carry the device path.
+        # With AcquireNotify the owner is already set from the subscribing
+        # device. In the StartNotify fallback BlueZ does not say who
+        # subscribed; ownership is then enforced on reads and writes.
         self.subscribed = True
         if self.advertising:
             self.advertising = False
@@ -678,13 +760,14 @@ class Relay:
         if not self.queue:
             self._maybe_finish()
             return
-        data = self.queue.pop(0)
-        self.last = bytearray(data)
-        self.tx.set_value_and_notify(data)
+        data = self.queue[0]
+        if self.tx.send_notification(data):
+            self.queue.pop(0)
+            self.last = bytearray(data)
         if self.queue:
             # CoreBluetooth calls back when it is ready for the next value;
-            # BlueZ gives no such signal for PropertiesChanged notifications,
-            # so pace the queue with a short timer instead.
+            # BlueZ has no such signal, so pace the queue with a short timer
+            # (which also retries a send the socket could not take).
             self._pace_source = GLib.timeout_add(NOTIFY_PACE_MS, self._drain_step)
         else:
             self._maybe_finish()
@@ -708,25 +791,94 @@ class Relay:
 # Setup helpers and main.
 # --------------------------------------------------------------------------
 
+def bluez_error(error):
+    """'org.bluez.Error.X: message' for a D-Bus error, for diagnostics."""
+    try:
+        return "%s: %s" % (error.get_dbus_name(), error.get_dbus_message())
+    except AttributeError:
+        return str(error)
+
+
 def find_adapter(bus):
+    """(adapter path or None, number of adapters BlueZ knows).
+
+    Prefers an adapter that can be an LE peripheral. BlueZ lists
+    "peripheral" in Adapter1.Roles exactly when the controller supports LE
+    advertising, which is what `btmgmt info` shows as "advertising" under
+    "supported settings", so no manual btmgmt check is needed.
+    """
     manager = dbus.Interface(bus.get_object(BLUEZ_SERVICE, "/"), DBUS_OM_IFACE)
     objects = manager.GetManagedObjects()
-    for path, interfaces in objects.items():
-        if GATT_MANAGER_IFACE in interfaces and ADV_MANAGER_IFACE in interfaces:
-            return path
-    return None
+    adapters = 0
+    unknown = None
+    for path in sorted(objects):
+        interfaces = objects[path]
+        if ADAPTER_IFACE not in interfaces:
+            continue
+        adapters += 1
+        if GATT_MANAGER_IFACE not in interfaces or ADV_MANAGER_IFACE not in interfaces:
+            continue
+        roles = interfaces[ADAPTER_IFACE].get("Roles")
+        if roles is None:
+            unknown = unknown or path      # BlueZ without Roles: cannot tell
+        elif "peripheral" in [str(role) for role in roles]:
+            return path, adapters
+    return unknown, adapters
+
+
+def advertising_slots(bus, adapter_path):
+    """Free LE advertising instances, or None if BlueZ does not say."""
+    props = dbus.Interface(bus.get_object(BLUEZ_SERVICE, adapter_path), DBUS_PROP_IFACE)
+    try:
+        return int(props.Get(ADV_MANAGER_IFACE, "SupportedInstances"))
+    except dbus.exceptions.DBusException:
+        return None
+
+
+def open_bluetooth():
+    """Connect to bluetoothd and pick a usable adapter, or exit with a hint.
+
+    Runs before waiting for the phone, so an unusable PC is reported before
+    anything is started on Android.
+    """
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    try:
+        bus = dbus.SystemBus()
+    except dbus.exceptions.DBusException:
+        fail("Cannot reach the system D-Bus (is bluetoothd running?).")
+    try:
+        adapter_path, adapters = find_adapter(bus)
+    except dbus.exceptions.DBusException as error:
+        fail("Cannot talk to bluetoothd (%s).\n"
+             "bluetoothd に接続できません。sudo systemctl start bluetooth を試してください。"
+             % bluez_error(error))
+    if adapters == 0:
+        fail("No Bluetooth adapter found. Check `rfkill list` and that the adapter is plugged in.\n"
+             "Bluetooth アダプタが見つかりません。rfkill list でブロックされていないか確認してください。")
+    if adapter_path is None:
+        fail("No Bluetooth adapter here can advertise as an LE peripheral "
+             "(`btmgmt info` would not list \"advertising\" under supported settings).\n"
+             "この PC の Bluetooth は LE ペリフェラル（広告）に対応していません。"
+             "対応する USB アダプタ（Bluetooth 4.0 以降）を使ってください。")
+    if not ensure_powered(bus, adapter_path):
+        fail("Enable Bluetooth and allow Bluetooth access on this computer.\n"
+             "Bluetooth をオンにしてください（bluetoothctl power on / rfkill unblock bluetooth）。")
+    if advertising_slots(bus, adapter_path) == 0:
+        fail("No free LE advertising slot on this adapter. Stop other programs that advertise over Bluetooth.\n"
+             "広告スロットに空きがありません。Bluetooth で広告している他のプログラムを止めてください。")
+    return bus, adapter_path
 
 
 def ensure_powered(bus, adapter_path):
     props = dbus.Interface(bus.get_object(BLUEZ_SERVICE, adapter_path), DBUS_PROP_IFACE)
     try:
-        powered = props.Get("org.bluez.Adapter1", "Powered")
+        powered = props.Get(ADAPTER_IFACE, "Powered")
     except dbus.exceptions.DBusException:
         return False
     if powered:
         return True
     try:
-        props.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True))
+        props.Set(ADAPTER_IFACE, "Powered", dbus.Boolean(True))
     except dbus.exceptions.DBusException:
         return False
     return True
@@ -751,6 +903,10 @@ def main(argv):
         fail("Missing forwarded port.")
     probe_mode = "--probe" in args[1:]
 
+    bus = adapter_path = None
+    if not probe_mode:
+        bus, adapter_path = open_bluetooth()
+
     print("Waiting for MuseDive on Android…")
     sys.stdout.flush()
     deadline = time.monotonic() + TIMEOUT_SECONDS
@@ -765,18 +921,6 @@ def main(argv):
     if probe_mode:
         pipe.probe()
         return 0
-
-    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
-    try:
-        bus = dbus.SystemBus()
-    except dbus.exceptions.DBusException:
-        fail("Cannot reach the system D-Bus (is bluetoothd running?).")
-
-    adapter_path = find_adapter(bus)
-    if adapter_path is None:
-        fail("No Bluetooth adapter with GATT and LE advertising support was found.")
-    if not ensure_powered(bus, adapter_path):
-        fail("Enable Bluetooth and allow Bluetooth access on this computer.")
 
     relay = Relay(bus, pipe, adapter_path)
     mainloop = GLib.MainLoop()
