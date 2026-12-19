@@ -1,5 +1,7 @@
 #!/bin/bash
-# Copyright 2026 karuta88
+# Portions translated from MuseDive for Android (mac-relay/start.command),
+# Copyright 2026 notef. Licensed under the Apache License, Version 2.0.
+# Linux port Copyright 2026 karuta88.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Linux counterpart of ../mac-relay/start.command (MuseDive for Android).
@@ -21,7 +23,7 @@ if [[ "${1:-}" == --probe && "$serial" != emulator-5556 ]]; then exit 1; fi
 # a previous session persists.
 missing=0
 if ! command -v adb >/dev/null 2>&1; then
-    echo "adb が見つかりません。次で入ります: sudo apt install -y android-tools-adb"
+    echo "adb が見つかりません。次で入ります: sudo apt install -y adb"
     missing=1
 fi
 if ! python3 -c "import dbus, gi" >/dev/null 2>&1; then
@@ -34,7 +36,7 @@ if ! systemctl is-active --quiet bluetooth 2>/dev/null; then
     missing=1
 fi
 if [[ "$missing" != 0 ]]; then
-    echo "まとめて入れる場合: sudo apt update && sudo apt install -y android-tools-adb python3-dbus python3-gi bluetooth"
+    echo "まとめて入れる場合: sudo apt update && sudo apt install -y adb python3-dbus python3-gi bluetooth"
     exit 1
 fi
 if [[ "$(adb -s "$serial" get-state)" != device ]]; then

@@ -18,7 +18,7 @@ Mac が手元にない場合に、Ubuntu（ライブ USB でも可）で初回�
 ```sh
 # 1. 必要なパッケージを入れる（universe リポジトリが無効なら先に有効化）
 sudo add-apt-repository -y universe 2>/dev/null || true
-sudo apt update && sudo apt install -y android-tools-adb python3-dbus python3-gi bluetooth git
+sudo apt update && sudo apt install -y adb python3-dbus python3-gi bluetooth git
 
 # 2. Bluetooth サービスを起動し、アダプタの電源を入れる
 sudo systemctl start bluetooth
@@ -41,7 +41,7 @@ chmod +x start.sh
 ## 必要なもの
 
 - Bluetooth Low Energy（4.0 以降）対応アダプタのある Ubuntu。BlueZ（`bluetooth` パッケージ）の bluetoothd が動いていること
-- `adb`（`android-tools-adb` パッケージ、または Android SDK Platform Tools）
+- `adb`（Ubuntu の `adb` パッケージ、または Android SDK Platform Tools。旧名の `android-tools-adb` は 22.04 以降にはありません）
 - Python 3 と `python3-dbus`、`python3-gi`
 - 信頼できる場所と USB ケーブル。**コミュニティ版のペアリング手順は最初に接続してきた Bluetooth クライアントを信頼する**ので、人の少ない場所で行ってください
 
@@ -78,9 +78,10 @@ ANDROID_SERIAL=emulator-5556 ./start.sh --probe
 BlueZ の D-Bus API に合わせたため、Mac 版と完全には同じにならない点があります。
 
 - **通知のフロー制御**: CoreBluetooth は「次を送ってよい」タイミングを教えてくれますが、BlueZ の PropertiesChanged 方式の通知には相当する合図がありません。そのため通知キューは短いタイマ（10 ミリ秒間隔）で小出しにします。
-- **購読した端末の特定**: BlueZ の StartNotify / StopNotify には接続元端末の情報が含まれません。所有者（最初に接続した端末）の判定は、端末パスが渡ってくる読み取り・書き込みでは Mac 版どおり厳密に行いますが、購読の開始・終了そのものでは端末を区別できません。
-- **書き込みの再組み立て**: prepared write（分割書き込み）は `prepare-authorize` で1チャンクずつ検証だけを行い、実際に転送するのは Execute Write のときに BlueZ が組み立てて渡してくる完成値です。オフセット指定の部分書き込みは同じ検証を通したうえで、短いデバウンス（100 ミリ秒）のあとにまとめて転送します。
-- **MTU の扱い**: スマホへ渡す上限値（limit）は、BlueZ の WriteValue オプションに `mtu` があればそれを使い、なければ安全側の最小値 20 を使います（Mac 版は端末の maximumUpdateValueLength を直接使います）。
+- **購読した端末の特定**: BlueZ の StartNotify / StopNotify には接続元端末の情報が含まれません。所有者（最初に書き込んだ端末）の判定は、端末パスが渡ってくる読み取り・書き込みでは Mac 版どおり厳密に行いますが、購読の開始・終了そのものでは端末を区別できません。また bluetoothd は最後の購読者がいなくなったときにしか StopNotify を呼ばないため、所有者の切断は `org.bluez.Device1` の `Connected` でも監視しています。
+- **書き込みの再組み立て**: prepared write（分割書き込み）は bluetoothd が自分でキューに貯めて連結し、Execute Write のときに完成値を1回の WriteValue で渡してくるので、それをそのまま転送します。RX 特性に `authorize` フラグは付けません（付けると最初のチャンクで空の値の WriteValue が来ます。また `prepare-authorize` はフラグ名として存在せず、付けるとサービス登録自体が失敗します）。連結されずにオフセット付きで届いた書き込みだけは、続きかどうかを検証したうえで短いデバウンス（100 ミリ秒）のあとにまとめて転送します。
+- **MTU の扱い**: スマホへ渡す上限値（limit）は、BlueZ の WriteValue オプション `mtu`（交換済みの ATT MTU）から 3 を引いた値です。通知 1 回に載るのは ATT MTU − 3 バイトで、bluetoothd はそれを超える値を黙って切り詰めるためです（Mac 版の maximumUpdateValueLength と同じ値）。`mtu` がなければ安全側の最小値 20 を使います。
+- **広告フラグ**: CoreBluetooth は常に LE General Discoverable として広告しますが、BlueZ はアダプタ自体が「検出可能」のときしかそのフラグを付けません。そのため広告に `Discoverable: true` を明示しています。
 - **タイムアウト**: 全体の制限時間 300 秒は Mac 版と同じです。接続待ちは SIGALRM、メインループ内は GLib のタイマで実装しています。
 
 ## ライセンスと帰属

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-# Copyright 2026 karuta88
+# Portions translated from MuseDive for Android (mac-relay/Relay.swift),
+# Copyright 2026 notef. Licensed under the Apache License, Version 2.0.
+# Linux port Copyright 2026 karuta88.
 # SPDX-License-Identifier: Apache-2.0
 #
 # MuseDive setup relay for Linux (BlueZ).
@@ -20,14 +22,19 @@
 #     (0 = success).
 #   * Relay -> phone frames: word(length) + word(limit) + payload, where
 #     limit = clamp(central's maximum update value length, 20, 160).
+#     The maximum update value length is ATT_MTU - 3 (what CoreBluetooth's
+#     maximumUpdateValueLength reports); bluetoothd truncates notifications
+#     to that size, so the phone must never chunk larger.
 #
 # BLE peripheral (BlueZ GATT server instead of CoreBluetooth):
 #   * Service  7fdd3d1c-38ea-46cf-8b46-314ecf5f240c
 #   * RX char  4d593029-28a2-4a6e-a1f0-3c2d5e8f9b01 (write, write-without-response)
 #   * TX char  d75dc4ca-7b2b-4e9c-8f0a-1d2e3f4a5b6c (read, notify)
 #   * Advertises the service UUID with local name "MG-mac".
-#   * Single owner: the first central that writes (or, failing that, reads)
-#     owns the session. Advertising stops on the first subscribe.
+#   * Single owner: the first central that writes owns the session.
+#     Advertising stops on the first subscribe. The owner's disconnect is
+#     also watched through org.bluez.Device1.Connected, because bluetoothd
+#     only calls StopNotify when the last subscriber goes away.
 #   * Overall timeout: 300 seconds.
 #
 # Known differences from CoreBluetooth (see README.md for details):
@@ -37,8 +44,13 @@
 #   * CoreBluetooth reports when the controller is ready for the next
 #     notification; BlueZ has no such callback for PropertiesChanged-based
 #     notifications, so notifications are paced with a small timer.
-#   * The central's maximum update value length is taken from the BlueZ
-#     WriteValue "mtu" option when present, otherwise the safe minimum 20.
+#   * The central's maximum update value length is the BlueZ WriteValue
+#     "mtu" option (the exchanged ATT MTU) minus 3 when present, otherwise
+#     the safe minimum 20.
+#   * Long (prepared) writes are queued and reassembled by bluetoothd, which
+#     delivers the complete value in one WriteValue on Execute Write. The
+#     characteristic must not carry the "authorize" flag: with it, bluetoothd
+#     sends an empty authorization WriteValue for the first chunk.
 
 import json
 import os
@@ -59,6 +71,7 @@ ADV_MANAGER_IFACE = "org.bluez.LEAdvertisingManager1"
 GATT_SERVICE_IFACE = "org.bluez.GattService1"
 GATT_CHRC_IFACE = "org.bluez.GattCharacteristic1"
 ADV_IFACE = "org.bluez.LEAdvertisement1"
+DEVICE_IFACE = "org.bluez.Device1"
 DBUS_PROP_IFACE = "org.freedesktop.DBus.Properties"
 DBUS_OM_IFACE = "org.freedesktop.DBus.ObjectManager"
 
@@ -88,6 +101,19 @@ def word(value):
 
 def clamp_limit(limit):
     return min(160, max(20, int(limit)))
+
+
+def notify_limit(options):
+    """Largest notification payload for the writing central.
+
+    BlueZ's "mtu" option is the exchanged ATT MTU. A notification carries
+    ATT_MTU - 3 value bytes (1 opcode + 2 handle), and bluetoothd silently
+    truncates longer values, so that is the limit the phone must chunk to.
+    """
+    mtu = options.get("mtu")
+    if mtu is None:
+        return 20
+    return int(mtu) - 3
 
 
 def fail(message):
@@ -159,14 +185,26 @@ class Pipe:
             return None
         return data[0] * 256 + data[1]
 
-    def send(self, data):
+    def try_send(self, data):
+        """Send all bytes; False if the USB pipe is gone."""
         try:
             self.sock.sendall(data)
         except OSError:
+            return False
+        return True
+
+    def send(self, data):
+        # Only for the probe, outside the main loop. Inside D-Bus handlers
+        # use try_send so the main loop can quit cleanly.
+        if not self.try_send(data):
             fail("USB disconnected.")
 
+    @staticmethod
+    def frame(data, limit):
+        return word(len(data)) + word(clamp_limit(limit)) + data
+
     def write(self, data, limit):
-        self.send(word(len(data)) + word(clamp_limit(limit)) + data)
+        self.send(self.frame(data, limit))
 
     def probe(self):
         """--probe mode: same exchange as the Swift relay's probe()."""
@@ -198,7 +236,22 @@ class Pipe:
 # BlueZ GATT application objects.
 # --------------------------------------------------------------------------
 
-class Application(dbus.service.Object):
+class BluezObject(dbus.service.Object):
+    """dbus.service.Object with the get_path() helper the BlueZ examples use.
+
+    dbus-python's Object has no get_path(); without this every call below
+    fails with AttributeError before anything is registered.
+    """
+
+    def __init__(self, bus, path):
+        super().__init__(bus, path)
+        self.path = path
+
+    def get_path(self):
+        return dbus.ObjectPath(self.path)
+
+
+class Application(BluezObject):
     def __init__(self, bus):
         super().__init__(bus, APP_PATH)
         self.services = []
@@ -216,7 +269,7 @@ class Application(dbus.service.Object):
         return response
 
 
-class Service(dbus.service.Object):
+class Service(BluezObject):
     def __init__(self, bus, path, uuid, primary=True):
         super().__init__(bus, path)
         self.uuid = uuid
@@ -251,7 +304,7 @@ class Service(dbus.service.Object):
         return props[property_name]
 
 
-class Characteristic(dbus.service.Object):
+class Characteristic(BluezObject):
     def __init__(self, bus, path, uuid, flags, service_path):
         super().__init__(bus, path)
         self.uuid = uuid
@@ -302,19 +355,24 @@ class Characteristic(dbus.service.Object):
 class RxCharacteristic(Characteristic):
     """Central -> relay -> phone. Write / write-without-response.
 
-    Prepared writes are authorized chunk by chunk ('prepare-authorize'):
-    each chunk is validated against the reassembly buffer (offset 0 starts a
-    new value, offset == buffered length appends, anything else is an invalid
-    offset) but nothing is forwarded; bluetoothd reassembles the queue and
-    delivers the complete value in a final WriteValue when the central sends
-    Execute Write, and only that complete value is forwarded to the phone.
-    Plain partial writes (offset option without prepare) are reassembled the
-    same way and flushed after a short debounce.
+    Long (prepared) writes need no handling here: bluetoothd queues the
+    Prepare Write chunks itself, merges contiguous ones, and on Execute Write
+    delivers the complete value in a single WriteValue with offset 0, which
+    is forwarded to the phone as is.
+
+    Do not add the "authorize" flag. BlueZ rejects unknown flags such as
+    "prepare-authorize" (RegisterApplication then fails), and with
+    "authorize" it sends an empty WriteValue for the first chunk.
+
+    A write that still arrives with a non-zero offset (a prepared write that
+    bluetoothd could not merge) is reassembled against the pending value
+    (offset == buffered length appends, anything else is an invalid offset)
+    and flushed after a short debounce.
     """
 
     def __init__(self, bus, relay):
         super().__init__(bus, RX_PATH, RX_UUID,
-                         ["write", "write-without-response", "prepare-authorize"],
+                         ["write", "write-without-response"],
                          SERVICE_PATH)
         self.relay = relay
         self.buffer = bytearray()
@@ -351,22 +409,15 @@ class RxCharacteristic(Characteristic):
         data = bytes(bytearray(value))
         device = str(options.get("device", ""))
         offset = int(options.get("offset", 0))
-        prepare = bool(options.get("prepare-authorize", False))
 
         if not data:
             raise NotPermittedException("Empty write.")
         self._check_owner(device)
 
-        if prepare:
-            # Authorization only: validate and buffer, forward nothing.
-            self._assemble(data, offset)
-            return
-
         if offset:
-            # Partial write without prepare: reassemble and debounce-flush.
+            # Unmerged partial write: reassemble and debounce-flush.
             self._assemble(data, offset)
-            if device:
-                self.relay.owner = device
+            self.relay.set_owner(device)
             if self.flush_source is not None:
                 GLib.source_remove(self.flush_source)
             self.flush_source = GLib.timeout_add(PARTIAL_FLUSH_MS, self._flush_partial)
@@ -376,11 +427,12 @@ class RxCharacteristic(Characteristic):
         # bluetoothd delivers on Execute Write after prepared writes.
         if len(data) > MAX_WRITE:
             raise InvalidValueLengthException("Write exceeds %d bytes." % MAX_WRITE)
+        if self.flush_source is not None:
+            GLib.source_remove(self.flush_source)
+            self.flush_source = None
         self.buffer = bytearray()
-        if device:
-            self.relay.owner = device
-        limit = options.get("mtu", 20)
-        self.relay.forward_write(data, int(limit))
+        self.relay.set_owner(device)
+        self.relay.forward_write(data, notify_limit(options))
 
 
 class TxCharacteristic(Characteristic):
@@ -419,7 +471,7 @@ class TxCharacteristic(Characteristic):
         self.relay.on_unsubscribe()
 
 
-class Advertisement(dbus.service.Object):
+class Advertisement(BluezObject):
     def __init__(self, bus):
         super().__init__(bus, ADV_PATH)
 
@@ -429,6 +481,11 @@ class Advertisement(dbus.service.Object):
                 "Type": dbus.String("peripheral"),
                 "ServiceUUIDs": dbus.Array([SERVICE_UUID], signature="s"),
                 "LocalName": dbus.String(LOCAL_NAME),
+                # CoreBluetooth always advertises as LE General Discoverable.
+                # BlueZ only does so while the adapter itself is discoverable
+                # (normally only while the Bluetooth settings panel is open),
+                # so request the flag explicitly.
+                "Discoverable": dbus.Boolean(True),
             }
         }
 
@@ -471,6 +528,8 @@ class Relay:
         self.advertising = False
         self._pace_source = None
         self._finish_scheduled = False
+        self._finished = False
+        self._owner_watch = None
 
         self.app = Application(bus)
         service = Service(bus, SERVICE_PATH, SERVICE_UUID)
@@ -505,11 +564,18 @@ class Relay:
         self.advertising = True
         # Same signal the Swift relay sends when advertising starts: one
         # zero word tells MuseDive the relay is up.
-        self.pipe.send(word(0))
+        if not self.pipe.try_send(word(0)):
+            self._fail_from_main("USB disconnected.")
+            return
         print("Open Muse on this Android phone and add MG-mac. Keep USB connected.")
         sys.stdout.flush()
 
     def finish(self, code):
+        # The first outcome wins (a disconnect can be reported twice: by
+        # Device1.Connected and by StopNotify).
+        if self._finished:
+            return
+        self._finished = True
         self.exit_code = code
         if self.mainloop is not None:
             self.mainloop.quit()
@@ -554,9 +620,38 @@ class Relay:
 
     def forward_write(self, data, limit):
         # Runs in the main loop (called from WriteValue).
-        self.pipe.write(data, limit)
+        if not self.pipe.try_send(Pipe.frame(data, limit)):
+            self._fail_from_main("USB disconnected.")
 
     # -- BLE side ------------------------------------------------------------
+
+    def set_owner(self, device):
+        """Record the first writing central and watch for its disconnect."""
+        if not device or self.owner is not None:
+            return
+        self.owner = device
+        # bluetoothd calls StopNotify only when the *last* subscriber leaves,
+        # so a second subscribed central would hide the owner's disconnect.
+        # Device1.Connected is per device, like CoreBluetooth's per-central
+        # didUnsubscribeFrom.
+        self._owner_watch = self.bus.add_signal_receiver(
+            self._on_owner_properties,
+            signal_name="PropertiesChanged",
+            dbus_interface=DBUS_PROP_IFACE,
+            bus_name=BLUEZ_SERVICE,
+            path=device)
+
+    def _on_owner_properties(self, interface, changed, invalidated):
+        if interface != DEVICE_IFACE or "Connected" not in changed:
+            return
+        if not bool(changed["Connected"]):
+            self.on_owner_disconnected()
+
+    def on_owner_disconnected(self):
+        if self.result is not None:
+            self.finish(0 if self.result == 0 else 1)
+        else:
+            self._fail_from_main("Muse disconnected. Restart pairing to try again.")
 
     def on_subscribe(self):
         # BlueZ does not report which device subscribed; ownership is
@@ -574,10 +669,7 @@ class Relay:
 
     def on_unsubscribe(self):
         self.subscribed = False
-        if self.result is not None:
-            self.finish(0 if self.result == 0 else 1)
-        else:
-            self._fail_from_main("Muse disconnected. Restart pairing to try again.")
+        self.on_owner_disconnected()
 
     def drain(self):
         if not self.subscribed or self._pace_source is not None:
