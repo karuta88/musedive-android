@@ -537,6 +537,13 @@ class TxCharacteristic(Characteristic):
 
     @dbus.service.method(GATT_CHRC_IFACE)
     def StopNotify(self):
+        if self.notify_sock is not None:
+            # With AcquireNotify the owner's socket is the only reliable
+            # signal. bluetoothd stores a refused central's CCC as enabled
+            # without counting it, so when that central leaves it decrements
+            # the owner's count to 0 and calls StopNotify, which says
+            # nothing about the owner.
+            return
         if not self.notifying:
             return
         self.notifying = False

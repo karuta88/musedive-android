@@ -88,7 +88,7 @@ sudo btmgmt info    # supported settings に le と advertising があれば使�
 BlueZ の D-Bus API に合わせたため、Mac 版と完全には同じにならない点があります。
 
 - **通知のフロー制御**: CoreBluetooth は「次を送ってよい」タイミングを教えてくれますが、BlueZ には相当する合図がありません。そのため通知キューは短いタイマ（10 ミリ秒間隔）で小出しにします。
-- **購読した端末の特定**: TX 特性に `NotifyAcquired` を持たせているので、bluetoothd は購読時に StartNotify ではなく `AcquireNotify` を呼び、購読した端末のパスと MTU を渡してきます。最初に購読（または書き込み）した端末を所有者とし、ほかの端末の購読は `org.bluez.Error.Failed` で断ります（このエラーなら bluetoothd は StartNotify に切り替えません）。所有者が購読をやめたり切断したりすると bluetoothd が通知用ソケットを閉じるので、Mac 版の didUnsubscribeFrom と同じく端末ごとに検知できます。
+- **購読した端末の特定**: TX 特性に `NotifyAcquired` を持たせているので、bluetoothd は購読時に StartNotify ではなく `AcquireNotify` を呼び、購読した端末のパスと MTU を渡してきます。最初に購読（または書き込み）した端末を所有者とし、ほかの端末の購読は `org.bluez.Error.Failed` で断ります（このエラーなら bluetoothd は StartNotify に切り替えません）。所有者が購読をやめたり切断したりすると bluetoothd が通知用ソケットを閉じるので、Mac 版の didUnsubscribeFrom と同じく端末ごとに検知できます。なお、AcquireNotify を使っている間は StopNotify を無視します。断った端末も bluetoothd 側では購読中として記録されるため、その端末が去ると所有者の購読カウントが 0 になり、所有者とは関係のない StopNotify が呼ばれるからです。
 - **通知の宛先**: bluetoothd は通知を「通知を有効にした全端末」に送ります。そのため、断った 2 台目の端末にも（暗号化済みの）通知パケットは届きます。Mac 版は所有者だけに送れるので、ここは BlueZ の仕様上そろえられません。
 - **フォールバック**: AcquireNotify の応答が使えなかった場合、bluetoothd は StartNotify に切り替えます。その場合は購読した端末が分からないので、所有者の切断は `org.bluez.Device1` の `Connected` で監視します。
 - **書き込みの再組み立て**: prepared write（分割書き込み）は bluetoothd が自分でキューに貯めて連結し、Execute Write のときに完成値を1回の WriteValue で渡してくるので、それをそのまま転送します。RX 特性に `authorize` フラグは付けません（付けると最初のチャンクで空の値の WriteValue が来ます。また `prepare-authorize` はフラグ名として存在せず、付けるとサービス登録自体が失敗します）。連結されずにオフセット付きで届いた書き込みだけは、続きかどうかを検証したうえで短いデバウンス（100 ミリ秒）のあとにまとめて転送します。
