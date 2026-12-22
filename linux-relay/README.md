@@ -78,8 +78,13 @@ chmod +x start.sh
 デバッグ APK とテスト APK を入れた emulator-5556 に対して、Bluetooth を使わずに中継の疎通だけを確認できます
 （Mac 版の `--probe` と同じで、偽のトークンで端末情報だけを要求します）。
 
+instrumentは中継接続まで前景でブロックするので、probeは**別ターミナル**で実行してください。
+
 ```sh
+# ターミナル1
 adb -s emulator-5556 shell am instrument -w -e class gg.neighbor.musedive.MacRelayTest#hostDiscovery -e macRelay true gg.neighbor.musedive.test/androidx.test.runner.AndroidJUnitRunner
+
+# ターミナル2
 ANDROID_SERIAL=emulator-5556 ./start.sh --probe
 ```
 

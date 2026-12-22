@@ -30,7 +30,7 @@ if ! python3 -c "import dbus, gi" >/dev/null 2>&1; then
     echo "Python の dbus / gi モジュールがありません。次で入ります: sudo apt install -y python3-dbus python3-gi"
     missing=1
 fi
-if ! systemctl is-active --quiet bluetooth 2>/dev/null; then
+if [[ "${1:-}" != --probe ]] && ! systemctl is-active --quiet bluetooth 2>/dev/null; then
     echo "Bluetooth サービス (bluetoothd) が動いていません。次で入れて起動します:"
     echo "  sudo apt install -y bluetooth && sudo systemctl start bluetooth"
     missing=1
