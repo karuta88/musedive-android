@@ -32,7 +32,7 @@ import kotlinx.serialization.json.JsonObject
 /**
  * A spoken turn with Muse, started by any talk trigger: listen, send the note over the gadget's own session, speak
  * the replies (DESIGN.md 8.3). A press while Muse answers starts a new turn; Muse's work on the phone goes on.
- * Muse can also start a written turn from another chat (8.4).
+ * A written turn (8.4) starts from the home screen's text field, or from Muse in another chat.
  */
 class TalkController(
     private val context: Context,
@@ -72,33 +72,63 @@ class TalkController(
     /**
      * The `chat.send_text` tool: a written turn in the same chat a spoken one uses, its replies spoken and shown as
      * usual and handed back to the caller ([TextTurn]). It is refused while another turn waits for Muse; once only
-     * speech is left of that one, it may start. The owner comes first: a talk press, Pause or Stop ends it.
+     * speech is left of that one, it may start. The owner comes first: a new turn of theirs, Pause or Stop ends it.
      */
-    suspend fun sendTextFromMuse(params: JsonObject): JsonObject {
-        val text = Params(params).string("text").orEmpty()
-        TextTurn.problem(text)?.let { return LinkResult.error(it) }
+    suspend fun sendTextFromMuse(params: JsonObject): JsonObject =
+        when (val start = startWritten(Params(params).string("text").orEmpty(), typed = false)) {
+            is Start.Began -> start.turn.result()
+            is Start.Refused -> LinkResult.error(start.why)
+        }
+
+    /**
+     * The owner typed to Muse on the home screen: like a talk press, it takes the place of the turn before. False
+     * when nothing was sent; what fails after that comes back through [gg.neighbor.musedive.AppStatus.unsent].
+     */
+    fun sendTyped(text: String): Boolean {
+        val began = startWritten(text, typed = true) is Start.Began
+        if (!began) tell(R.string.talk_not_connected)
+        return began
+    }
+
+    private sealed class Start {
+        class Began(val turn: TextTurn) : Start()
+        class Refused(val why: String) : Start()
+    }
+
+    private fun startWritten(text: String, typed: Boolean): Start {
+        TextTurn.problem(text)?.let { return Start.Refused(it) }
         val prefs = context.museDive.prefs
-        if (prefs.policy.value.paused || !prefs.agreed.value) return LinkResult.error("paused by the owner")
+        if (prefs.policy.value.paused || !prefs.agreed.value) return Start.Refused("paused by the owner")
         val live = session()?.takeIf { it.isRegistered }
         val node = nodeId()
-        if (live == null || node == null) return LinkResult.error("MuseDive is not connected to Muse")
-        val chat = prefs.voiceChat() ?: return LinkResult.error("chat.send_text failed: this phone's chat could not be saved")
-        val started = synchronized(lock) {
-            if (waiting != 0) {
-                return LinkResult.error(if (written != null) "a text turn is already in progress" else "a voice turn is already in progress")
+        if (live == null || node == null) return Start.Refused("MuseDive is not connected to Muse")
+        val chat = prefs.voiceChat() ?: return Start.Refused("chat.send_text failed: this phone's chat could not be saved")
+        synchronized(lock) {
+            if (typed) {
+                speaker.stop()
+                written?.stopped(INTERRUPTED)
+            } else if (waiting != 0) {
+                return Start.Refused(if (written != null) "a text turn is already in progress" else "a voice turn is already in progress")
             }
             val id = turns.incrementAndGet()
             val next = TextTurn(live, chat, node, text, onHeard = { heard(id, it) }, onReply = { replied(id, it) })
             begin(id, next) {
-                status.heard.value = next.text
+                status.heard.value = text
+                status.reply.value = ""
                 status.talk.value = TalkPhase.SENDING
-                next.run()
+                val outcome = next.run()
                 museDone(id)
+                if (typed && outcome !is VoiceTurn.Outcome.Replied) unanswered(next)
                 speechEnds()
             }
-            next
+            return Start.Began(next)
         }
-        return started.result()
+    }
+
+    /** Typed words Muse cannot have go back to the field; for words it may have, sending again is the owner's call. */
+    private fun unanswered(turn: TextTurn) {
+        if (!turn.sent) status.unsent.value = turn.text
+        tell(if (turn.sent) R.string.write_unconfirmed else R.string.write_not_sent)
     }
 
     /** The owner paused MuseDive or pressed Stop: a written turn ends with what runs on the phone. */
@@ -113,7 +143,7 @@ class TalkController(
     private fun startTurn() {
         speaker.stop()
         synchronized(lock) {
-            written?.stopped("interrupted: the owner started to talk")
+            written?.stopped(INTERRUPTED)
             val id = turns.incrementAndGet()
             begin(id, null) {
                 try {
@@ -201,6 +231,7 @@ class TalkController(
     }
 
     private companion object {
+        const val INTERRUPTED = "interrupted: the owner started another turn"
         /** A press right after Start may come before the link is up. */
         const val CONNECT_WAIT_MS = 10_000L
         const val POLL_MS = 200L

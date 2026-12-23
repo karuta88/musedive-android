@@ -8,15 +8,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import gg.neighbor.musedive.AppStatus
 import gg.neighbor.musedive.Finish
 import gg.neighbor.musedive.R
 import gg.neighbor.musedive.avatar.MuseAvatar
@@ -39,7 +42,8 @@ fun HomeScreen(setup: SetupState, onDetails: () -> Unit, onSetup: () -> Unit, on
     val policy by app.prefs.policy.collectAsState()
     val running by MuseLinkService.running.collectAsState()
     val remaining = listOf(setup.microphone, setup.notifications, setup.battery).count { !it }
-    val home = HomeModel.of(HomeInputs(setup.essentials, remaining, link, phase, policy.paused, running, working, setup.microphone))
+    val inputs = HomeInputs(setup.essentials, remaining, link, phase, policy.paused, running, working, setup.microphone)
+    val home = HomeModel.of(inputs)
     LaunchedEffect(banner) {
         val shown = banner ?: return@LaunchedEffect
         delay(3000)
@@ -48,8 +52,20 @@ fun HomeScreen(setup: SetupState, onDetails: () -> Unit, onSetup: () -> Unit, on
     val resident by app.prefs.showAvatar.collectAsState()
     val heard by app.status.heard.collectAsState()
     val reply by app.status.reply.collectAsState()
+    var draft by rememberSaveable { mutableStateOf("") }
+    val unsent by app.status.unsent.collectAsState()
+    LaunchedEffect(unsent) {
+        val back = unsent ?: return@LaunchedEffect
+        draft = if (draft.isEmpty()) back else back + "\n" + draft
+        app.status.unsent.compareAndSet(back, null)
+    }
     HomePanel(home, banner, { app.status.banner.value = null }, onDetails, resident = resident,
         quit = { MuseLinkService.quit(context) }, toggle = { app.prefs.setAvatar(!resident) }, transcript = listOf(heard, reply).filter { it.isNotBlank() }.joinToString("\n"),
+        message = {
+            if (inputs.writable) MessageField(draft, { draft = it }, ready = link == AppStatus.Link.Ready) {
+                if (MuseLinkService.instance?.talk?.sendTyped(draft) == true) draft = ""
+            }
+        },
         press = {
         when (home.primary) {
             Primary.TALK, Primary.SEND -> TalkTrigger.press(context)
@@ -65,11 +81,15 @@ fun HomeScreen(setup: SetupState, onDetails: () -> Unit, onSetup: () -> Unit, on
 @Composable
 internal fun HomePanel(home: HomeModel, banner: Finish?, dismiss: () -> Unit, details: () -> Unit, press: () -> Unit,
     resident: Boolean = true, toggle: () -> Unit = {}, transcript: String = "", quit: () -> Unit = {},
+    message: @Composable () -> Unit = {},
 ) {
     val waiting = home.primary == Primary.TALK && !home.talking
     val palette = LocalPalette.current
     val ink = palette.ink
     val label = stringResource(home.primary.label)
+    val ime = WindowInsets.ime
+    val density = LocalDensity.current
+    val typing by remember(ime, density) { derivedStateOf { ime.getBottom(density) > 0 } }
     val accent = museAccent(home.look) ?: if (home.problem) Signal.stop else Signal.done
     Box(Modifier.fillMaxSize().background(palette.paper), Alignment.TopCenter) {
         Column(Modifier.widthIn(max = 480.dp).fillMaxSize().padding(horizontal = Space.side, vertical = Space.l),
@@ -105,7 +125,9 @@ internal fun HomePanel(home: HomeModel, banner: Finish?, dismiss: () -> Unit, de
                     }
                 }
             }
-            Key(if (waiting) stringResource(R.string.action_stop) else label,
+            message()
+            // With the keyboard open there is little room, and this key would end the link right under "Send".
+            if (!(typing && waiting)) Key(if (waiting) stringResource(R.string.action_stop) else label,
                 if (waiting) quit else press, Modifier.fillMaxWidth().heightIn(min = 72.dp),
                 fill = if (waiting || home.primary == Primary.STOP) Signal.stop else Signal.hero, style = MuseType.phase)
         }

@@ -13,8 +13,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 
 /**
- * One `chat.send_text` call: a written turn in this phone's own chat, and what its caller is told. The caller gets
- * [result] when the turn ends or is stopped, or shortly before Muse gives up on the call; the turn itself goes on
+ * A written turn in this phone's own chat: a `chat.send_text` call, or what the owner typed on the home screen. The
+ * tool's caller gets [result] when the turn ends or is stopped, or shortly before Muse gives up on the call; the turn itself goes on
  * until Muse is done, so a long job is still spoken and shown on the phone.
  */
 class TextTurn(
@@ -30,12 +30,16 @@ class TextTurn(
     private val end = CompletableDeferred<JsonObject>()
     private val turn = VoiceTurn(session, onHeard, { replies += it; onReply(it) }, nowMs)
 
+    /** Muse has the text, or may have it: sent again, the task could be done twice. */
+    val sent: Boolean get() = turn.sent
+
     /** Runs the turn until Muse is done with it. */
-    suspend fun run() {
+    suspend fun run(): VoiceTurn.Outcome {
         val outcome = turn.runText(chat, nodeId, text)
         end.complete(
             if (outcome is VoiceTurn.Outcome.Failed) LinkResult.error(words(outcome), payload()) else LinkResult.ok(payload()),
         )
+        return outcome
     }
 
     /** Something ended the turn early; its caller learns why at once. No effect on a turn that is over. */

@@ -1,11 +1,20 @@
 package gg.neighbor.musedive.ui.home
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import gg.neighbor.musedive.AppStatus.Link
 import gg.neighbor.musedive.core.cue.TalkPhase
 import gg.neighbor.musedive.ui.HomePanel
+import gg.neighbor.musedive.ui.MessageField
 import gg.neighbor.musedive.ui.Shots
 import gg.neighbor.musedive.ui.shoot
 import org.junit.Assert.assertEquals
@@ -39,6 +48,21 @@ class HomeShots {
     @Test @Config(qualifiers = "+ja-night")
     fun listening() = compose.shoot("listening_ja") {
         HomePanel(HomeModel.of(ready.copy(talk = TalkPhase.LISTENING)), null, {}, {}, {})
+    }
+
+    @Test fun writing() {
+        val sent = mutableListOf<String>()
+        compose.shoot("writing") {
+            var draft by remember { mutableStateOf("") }
+            HomePanel(HomeModel.of(ready), null, {}, {}, {}, message = {
+                MessageField(draft, { draft = it }, ready = true) { sent += draft; draft = "" }
+            })
+        }
+        compose.onNodeWithText("Send").assertIsNotEnabled()
+        compose.onNode(hasSetTextAction()).performTextInput("Open Notes")
+        compose.onNodeWithText("Send").assertIsEnabled().performClick()
+        assertEquals(listOf("Open Notes"), sent)
+        compose.onNodeWithText("Send").assertIsNotEnabled()
     }
 
     @Test @Config(qualifiers = "w320dp-h480dp-mdpi")

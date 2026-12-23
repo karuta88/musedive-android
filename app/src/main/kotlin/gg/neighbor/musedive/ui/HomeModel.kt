@@ -10,7 +10,14 @@ import gg.neighbor.musedive.cue.Notifications
 data class HomeInputs(
     val essentials: Boolean, val stepsLeft: Int, val link: Link, val talk: TalkPhase,
     val paused: Boolean, val running: Boolean, val working: Boolean, val microphone: Boolean = true,
-)
+) {
+    /**
+     * The text field shows: writing to Muse needs the link and the owner's consent, but no microphone. While MuseDive
+     * listens, the turn is being spoken, and the main key's "Send" sends that.
+     */
+    val writable: Boolean get() = essentials && running && !paused && link != Link.NotPaired && link != Link.PairAgain &&
+        talk != TalkPhase.PREPARING && talk != TalkPhase.LISTENING
+}
 
 enum class Primary(val label: Int) {
     TALK(R.string.home_talk), SEND(R.string.home_send), START(R.string.home_start),

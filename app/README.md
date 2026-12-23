@@ -26,7 +26,7 @@ Package `gg.neighbor.musedive` under `src/main/kotlin/gg/neighbor/musedive/`:
 | `talk/TalkActivity.kt`, `TalkTileService.kt` | Invisible, non-exported trampoline that lets the service use the microphone (the exported `AssistEntry` alias is the Assist entry); Quick Settings tile |
 | `cue/Notifications.kt`, `WorkNotifier.kt`, `Tones.kt` | Channels and notifications; "Muse is working…" and "Done ✓"; short tones |
 | `pairing/PairingImport.kt`, `BlePairingPeripheral.kt` | Pairing file import (checked with Muse first); Bluetooth pairing peripheral |
-| `ui/` | Compose screens: `MainActivity.kt`, `Onboarding.kt` (9 steps), `HomeScreen.kt`, `DetailsScreen.kt`, `PairingScreen.kt`, `SetupState.kt`, `Widgets.kt` |
+| `ui/` | Compose screens: `MainActivity.kt`, `Onboarding.kt` (9 steps), `HomeScreen.kt`, `MessageField.kt`, `DetailsScreen.kt`, `PairingScreen.kt`, `SetupState.kt`, `Widgets.kt` |
 
 Other files:
 
