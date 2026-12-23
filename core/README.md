@@ -24,6 +24,7 @@ Package `gg.neighbor.musedive.core` (see `docs/DESIGN.md` sections 3 to 5):
 | `link/GadgetTools.kt`, `DeviceGuide.kt` | `commands_v2` (same names and parameters as the iPhone, plus `chat.send_text`) and the `device.guide` Markdown |
 | `link/MuseApi.kt`, `LinkResult.kt`, `UploadForm.kt` | REST requests and replies, register params; result budget; `/fs/upload` body |
 | `link/VoiceTurn.kt` | A spoken or written turn over the session (`/chat/subscribe`, `/chat/stream`) |
+| `link/TurnSlot.kt` | One turn at a time, the owner first; what Pause and Stop end, speech included |
 | `link/TextTurn.kt`, `ToolCalls.kt` | `chat.send_text`: what its caller is told, and when; Muse's tool calls on the link |
 | `link/LinkInterfaces.kt` | What the app implements: `LinkSocket`, `LinkSocketFactory`, `MuseHttp` |
 | `pairing/PairingFile.kt` | Import of the Mac script's `muse-pairing.json` |

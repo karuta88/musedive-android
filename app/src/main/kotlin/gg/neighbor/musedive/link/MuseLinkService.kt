@@ -212,10 +212,10 @@ class MuseLinkService : Service() {
         return result
     }
 
-    /** What Muse is doing here ends: the phone commands, and the written turn that asked for them. */
+    /** What Muse is doing here ends: the phone commands, the written turn that asked for them, and its speech. */
     private fun stopWork() {
         dispatcher.stopAll()
-        talk.stopWritten()
+        talk.stop()
     }
 
     private fun onLinkState(state: LinkState) {

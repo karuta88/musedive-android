@@ -30,6 +30,7 @@ import gg.neighbor.musedive.talk.TalkTrigger
 import gg.neighbor.musedive.ui.home.*
 import gg.neighbor.musedive.ui.theme.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.getAndUpdate
 
 @Composable
 fun HomeScreen(setup: SetupState, onDetails: () -> Unit, onSetup: () -> Unit, onPair: () -> Unit) {
@@ -55,9 +56,8 @@ fun HomeScreen(setup: SetupState, onDetails: () -> Unit, onSetup: () -> Unit, on
     var draft by rememberSaveable { mutableStateOf("") }
     val unsent by app.status.unsent.collectAsState()
     LaunchedEffect(unsent) {
-        val back = unsent ?: return@LaunchedEffect
+        val back = app.status.unsent.getAndUpdate { null } ?: return@LaunchedEffect
         draft = if (draft.isEmpty()) back else back + "\n" + draft
-        app.status.unsent.compareAndSet(back, null)
     }
     HomePanel(home, banner, { app.status.banner.value = null }, onDetails, resident = resident,
         quit = { MuseLinkService.quit(context) }, toggle = { app.prefs.setAvatar(!resident) }, transcript = listOf(heard, reply).filter { it.isNotBlank() }.joinToString("\n"),

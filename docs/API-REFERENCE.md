@@ -143,7 +143,8 @@ Param: `text` (required, sent as written, up to 2000 characters).
 - **Not queued**: it runs beside the phone-command queue, because the turn's Muse calls `phone.*` while it answers.
 - **One turn at a time**: it is refused while another turn waits for Muse. It is meant for other chats; from inside the
   MuseDive chat Muse should call the phone tools directly.
-- **The owner comes first**: a talk press, a message typed on the home screen, Pause or Stop ends the turn at once. The accessibility service is not needed
+- **The owner comes first**: a talk press, a message typed on the home screen, Pause or Stop ends the turn at once, its
+  speech included. The accessibility service is not needed
   to send, but the phone tools the turn uses check it, the blocked apps and the pause as always.
 
 | Error | When |

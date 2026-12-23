@@ -17,15 +17,13 @@ import gg.neighbor.musedive.core.cue.TalkPress
 import gg.neighbor.musedive.core.link.GadgetSession
 import gg.neighbor.musedive.core.link.LinkResult
 import gg.neighbor.musedive.core.link.TextTurn
+import gg.neighbor.musedive.core.link.TurnSlot
 import gg.neighbor.musedive.core.link.VoiceTurn
 import gg.neighbor.musedive.cue.Tones
 import gg.neighbor.musedive.museDive
-import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 
@@ -48,14 +46,7 @@ class TalkController(
     private val listenFocus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
         .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).build())
         .build()
-    private val turns = AtomicInteger(0)
-    /** Guards the three below: the owner's presses come on the main thread, Muse's calls on the link's. */
-    private val lock = Any()
-    private var turn: Job? = null
-    /** The turn Muse has not finished answering, or 0. */
-    private var waiting = 0
-    /** That turn, when it is a written one. */
-    private var written: TextTurn? = null
+    private val slot = TurnSlot(scope, speaker) { status.talk.value = TalkPhase.IDLE }
 
     fun press() {
         when (TalkPress.action(status.talk.value)) {
@@ -65,7 +56,7 @@ class TalkController(
     }
 
     fun shutdown() {
-        synchronized(lock) { turn?.cancel() }
+        slot.close()
         speaker.shutdown()
     }
 
@@ -103,102 +94,61 @@ class TalkController(
         val node = nodeId()
         if (live == null || node == null) return Start.Refused("MuseDive is not connected to Muse")
         val chat = prefs.voiceChat() ?: return Start.Refused("chat.send_text failed: this phone's chat could not be saved")
-        synchronized(lock) {
-            if (typed) {
-                speaker.stop()
-                written?.stopped(INTERRUPTED)
-            } else if (waiting != 0) {
-                return Start.Refused(if (written != null) "a text turn is already in progress" else "a voice turn is already in progress")
-            }
-            val id = turns.incrementAndGet()
-            val next = TextTurn(live, chat, node, text, onHeard = { heard(id, it) }, onReply = { replied(id, it) })
-            begin(id, next) {
+        val turn = TurnSlot.Turn()
+        val next = TextTurn(live, chat, node, text, onHeard = { heard(turn, it) }, onReply = { replied(turn, it) })
+        val refusal = slot.begin(turn, next, byOwner = typed, ended = { if (typed) giveBack(next) }) {
+            slot.whenCurrent(turn) {
                 status.heard.value = text
                 status.reply.value = ""
                 status.talk.value = TalkPhase.SENDING
-                val outcome = next.run()
-                museDone(id)
-                if (typed && outcome !is VoiceTurn.Outcome.Replied) unanswered(next)
-                speechEnds()
             }
-            return Start.Began(next)
+            val outcome = next.run()
+            slot.museDone(turn)
+            // Words Muse may have stay out of the field: sending them again is the owner's call.
+            if (typed && outcome !is VoiceTurn.Outcome.Replied && !giveBack(next)) tell(R.string.write_unconfirmed)
+            slot.speechEnds()
         }
+        return if (refusal == null) Start.Began(next) else Start.Refused(refusal)
     }
 
-    /** Typed words Muse cannot have go back to the field; for words it may have, sending again is the owner's call. */
-    private fun unanswered(turn: TextTurn) {
-        if (!turn.sent) status.unsent.value = turn.text
-        tell(if (turn.sent) R.string.write_unconfirmed else R.string.write_not_sent)
+    /** Typed words Muse cannot have go back to the field, also when Pause, Stop or a new turn cut theirs short. */
+    private fun giveBack(turn: TextTurn): Boolean {
+        val words = turn.takeBack() ?: return false
+        status.unsent.update { waiting -> if (waiting == null) words else waiting + "\n" + words }
+        tell(R.string.write_not_sent)
+        return true
     }
 
-    /** The owner paused MuseDive or pressed Stop: a written turn ends with what runs on the phone. */
-    fun stopWritten() {
-        synchronized(lock) {
-            val stopping = written ?: return
-            stopping.stopped("stopped by the owner")
-            turn?.cancel()
-        }
-    }
+    /** The owner paused MuseDive or pressed Stop: the phone goes quiet, and a written turn ends with what runs on it. */
+    fun stop() = slot.stop()
 
     private fun startTurn() {
-        speaker.stop()
-        synchronized(lock) {
-            written?.stopped(INTERRUPTED)
-            val id = turns.incrementAndGet()
-            begin(id, null) {
-                try {
-                    runTurn(id)
-                } finally {
-                    audio.abandonAudioFocusRequest(listenFocus)
-                }
+        val turn = TurnSlot.Turn()
+        slot.begin(turn, null, byOwner = true) {
+            try {
+                runTurn(turn)
+            } finally {
+                audio.abandonAudioFocusRequest(listenFocus)
             }
         }
     }
 
-    /** Makes [work] the current turn, ending the one before; called with [lock] held. */
-    private fun begin(id: Int, text: TextTurn?, work: suspend () -> Unit) {
-        turn?.cancel()
-        waiting = id
-        written = text
-        // On completion rather than in a finally: a turn cancelled before it ran must be cleared away too.
-        turn = scope.launch { work() }.also { job ->
-            job.invokeOnCompletion {
-                text?.stopped("the turn ended early")
-                synchronized(lock) {
-                    museDone(id)
-                    if (turns.get() == id) status.talk.value = TalkPhase.IDLE
-                }
-            }
+    private fun heard(turn: TurnSlot.Turn, words: String) {
+        slot.whenCurrent(turn) {
+            status.heard.value = words
+            if (status.talk.value == TalkPhase.SENDING) status.talk.value = TalkPhase.THINKING
         }
     }
 
-    /** Muse owes turn [id] nothing more; from here on it is only spoken to its end. */
-    private fun museDone(id: Int) = synchronized(lock) {
-        if (waiting == id) {
-            waiting = 0
-            written = null
+    private fun replied(turn: TurnSlot.Turn, text: String) {
+        val said = slot.say(turn, text) {
+            status.reply.value = text
+            status.talk.value = TalkPhase.ANSWERING
         }
+        if (said) onReply(text)
     }
 
-    private fun heard(id: Int, words: String) {
-        status.heard.value = words
-        if (turns.get() == id && status.talk.value == TalkPhase.SENDING) status.talk.value = TalkPhase.THINKING
-    }
-
-    private fun replied(id: Int, text: String) {
-        status.reply.value = text
-        onReply(text)
-        if (turns.get() == id) status.talk.value = TalkPhase.ANSWERING
-        scope.launch { speaker.speak(text) }
-    }
-
-    /** Lets the last reply be heard to the end before the turn is over. */
-    private suspend fun speechEnds() {
-        delay(SPEECH_START_MS)
-        speaker.speaking.first { !it }
-    }
-
-    private suspend fun runTurn(id: Int) {
+    private suspend fun runTurn(turn: TurnSlot.Turn) {
         status.talk.value = TalkPhase.PREPARING
         if (!recorder.permitted()) return tell(R.string.talk_no_mic)
         val live = withTimeoutOrNull(CONNECT_WAIT_MS) {
@@ -218,12 +168,12 @@ class TalkController(
         status.heard.value = ""
         val outcome = VoiceTurn(
             session = live,
-            onHeard = { heard(id, it) },
-            onReply = { replied(id, it) },
+            onHeard = { heard(turn, it) },
+            onReply = { replied(turn, it) },
         ).run(chat, node, note.pcm)
-        museDone(id)
+        slot.museDone(turn)
         if (outcome is VoiceTurn.Outcome.Failed) tell(R.string.talk_failed)
-        speechEnds()
+        slot.speechEnds()
     }
 
     private fun tell(message: Int) {
@@ -231,11 +181,8 @@ class TalkController(
     }
 
     private companion object {
-        const val INTERRUPTED = "interrupted: the owner started another turn"
         /** A press right after Start may come before the link is up. */
         const val CONNECT_WAIT_MS = 10_000L
         const val POLL_MS = 200L
-        /** Text-to-speech takes a moment to report that it started speaking. */
-        const val SPEECH_START_MS = 500L
     }
 }

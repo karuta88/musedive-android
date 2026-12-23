@@ -5,6 +5,7 @@ package gg.neighbor.musedive.core.link
 
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
@@ -28,10 +29,17 @@ class TextTurn(
 ) {
     private val replies = CopyOnWriteArrayList<String>()
     private val end = CompletableDeferred<JsonObject>()
+    private val takenBack = AtomicBoolean()
     private val turn = VoiceTurn(session, onHeard, { replies += it; onReply(it) }, nowMs)
 
     /** Muse has the text, or may have it: sent again, the task could be done twice. */
     val sent: Boolean get() = turn.sent
+
+    /**
+     * The text, once, when Muse cannot have it: for giving the owner's typed words back. For a turn that is over,
+     * whether it failed, was cancelled on the way or never ran.
+     */
+    fun takeBack(): String? = text.takeIf { !turn.sent && takenBack.compareAndSet(false, true) }
 
     /** Runs the turn until Muse is done with it. */
     suspend fun run(): VoiceTurn.Outcome {

@@ -84,7 +84,7 @@ file-by-file lists, kept current, are in [core/README.md](../core/README.md) and
 - `link/` `GadgetSession.kt` (handshake → control stream → `link.register` → invoke loop), `GadgetConnection.kt`
   (backoff, 401 refresh, outcomes), `GadgetTools.kt` (`commands_v2` definitions), `DeviceGuide.kt`, `MuseApi.kt`
   (REST requests and replies), `LinkResult.kt` (result shapes and the 256 KiB budget), `SideStreams.kt`,
-  `VoiceTurn.kt`, `TextTurn.kt` and `ToolCalls.kt` (`chat.send_text`), `UploadForm.kt` (multipart body for `/fs/upload`), `LinkInterfaces.kt` (`LinkSocket`, `MuseHttp`).
+  `VoiceTurn.kt`, `TextTurn.kt` and `ToolCalls.kt` (`chat.send_text`), `TurnSlot.kt` (one turn at a time), `UploadForm.kt` (multipart body for `/fs/upload`), `LinkInterfaces.kt` (`LinkSocket`, `MuseHttp`).
 - `pairing/` `PairingResponder.kt` (the BLE message state machine of `Scripts/muse-pair.swift`, without
   CoreBluetooth), `PairingFile.kt` (parse and validate an imported file), `PairingCheck.kt` (check a pairing with
   Muse before saving it).
@@ -371,11 +371,12 @@ returned. Differences from 8.3:
   the caller needs the outcome. `VoiceTurn` watches the link's tool calls (`ToolCalls`) and Muse's `agent.status` and
   `task.status` rows, as the SDK's `MuseTurn` does.
 - The caller hears back within the tool's timeout in any case; the turn goes on without it.
-- There is one turn at a time. The owner's talk press, Pause or Stop ends a written turn.
+- There is one turn at a time (`TurnSlot`). The owner's talk press, Pause or Stop ends a written turn, also when only
+  its speech is left. Pause and Stop silence the phone whatever turn the speech belongs to.
 
 The owner starts the same turn from the home screen's text field. It takes the place of the turn before, as a talk
 press does. The field shows while the link runs, and can send once the link is up. Words that never reached Muse come
-back to the field (`AppStatus.unsent`); when Muse may have them, a notice says so and sending again is left to the owner.
+back to the field (`AppStatus.unsent`), also when Pause, Stop or a new turn cut theirs short; when Muse may have them, a notice says so and sending again is left to the owner.
 With the keyboard open, the large Stop key at the bottom (it ends the link) is hidden, so it is not hit by mistake.
 
 ## 9. Working and finished cues
