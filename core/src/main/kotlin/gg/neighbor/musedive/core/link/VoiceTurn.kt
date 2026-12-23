@@ -8,6 +8,7 @@ import gg.neighbor.musedive.core.muse.MuseChatRow
 import gg.neighbor.musedive.core.muse.MuseChatTurn
 import gg.neighbor.musedive.core.muse.MuseHeader
 import gg.neighbor.musedive.core.muse.MuseServiceFrame.Payload
+import gg.neighbor.musedive.core.muse.MuseTextMessage
 import gg.neighbor.musedive.core.muse.MuseVoiceNote
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
@@ -16,9 +17,10 @@ import java.util.UUID
 import kotlinx.coroutines.delay
 
 /**
- * A spoken turn over the gadget's own session (MuseVoice.kt has the formats): the reply subscription opens first,
- * then the note goes up; each finished reply goes to [onReply] as it arrives. Muse may call this phone's tools
- * while it works on the turn; those run as usual.
+ * A spoken or written turn over the gadget's own session (MuseVoice.kt has the formats): the reply subscription
+ * opens first, then the note goes up; each finished reply goes to [onReply] as it arrives. Muse may call this
+ * phone's tools while it works on the turn; those run as usual, which is why a turn never runs inside the
+ * phone-command queue (it would wait on itself).
  */
 class VoiceTurn(
     private val session: GadgetSession,
@@ -70,7 +72,14 @@ class VoiceTurn(
         return Subscription(id, status)
     }
 
-    suspend fun run(chat: UUID, nodeId: String, pcm: ShortArray): Outcome {
+    suspend fun run(chat: UUID, nodeId: String, pcm: ShortArray): Outcome =
+        runBody(chat, nodeId, MuseVoiceNote.body(chat, nodeId, pcm))
+
+    /** A written turn: same subscription and reply collection as a spoken one, with [text] as the message. */
+    suspend fun runText(chat: UUID, nodeId: String, text: String): Outcome =
+        runBody(chat, nodeId, MuseTextMessage.body(chat, nodeId, text))
+
+    private suspend fun runBody(chat: UUID, nodeId: String, body: ByteArray): Outcome {
         require(chat.version() == 4 && chat.variant() == 2)
         var subscription = subscribe(chat) ?: return Outcome.Failed(Failure.SUBSCRIBE)
         try {
@@ -78,7 +87,6 @@ class VoiceTurn(
             val fresh = status == 404
             if (!fresh && !subscribed) return Outcome.Failed(Failure.SUBSCRIBE, status)
             if (!fresh && status !in 200..299) return Outcome.Failed(Failure.SUBSCRIBE, status)
-            val body = MuseVoiceNote.body(chat, nodeId, pcm)
             val reply = session.request("POST", "/chat/stream", body, headers = headers("application/json"), timeoutMs = ACK_TIMEOUT_MS)
                 ?: return Outcome.Failed(Failure.NO_ANSWER)
             val ack = MuseChatAck.parse(reply.body, chat)

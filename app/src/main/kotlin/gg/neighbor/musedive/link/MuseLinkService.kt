@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
 
 /**
  * Holds the gadget link to the owner's Muse while the owner has pressed Start (DESIGN.md 12): the connection with
@@ -176,7 +177,7 @@ class MuseLinkService : Service() {
                 http = OkHttpMuseHttp(),
                 sockets = OkHttpSockets(),
                 appVersion = BuildConfig.VERSION_NAME,
-                onInvoke = dispatcher::handle,
+                onInvoke = ::invoke,
                 onState = ::onLinkState,
                 onRecordChanged = app.pairing::save,
             )
@@ -193,6 +194,13 @@ class MuseLinkService : Service() {
             app.pairing.paired.first { it }
         }
     }
+
+    /**
+     * `chat.send_text` bypasses the phone-command queue: it starts a chat turn, and that turn's Muse calls
+     * phone commands while it runs — queued behind itself, they would time out waiting for the turn to end.
+     */
+    private suspend fun invoke(command: String, params: JsonObject): JsonObject =
+        if (command == "chat.send_text") talk.sendTextFromMuse(params) else dispatcher.handle(command, params)
 
     private fun onLinkState(state: LinkState) {
         app.status.link.value = when (state) {

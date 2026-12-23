@@ -46,6 +46,25 @@ object MuseVoiceNote {
     }
 }
 
+/**
+ * A written turn with Muse, in the same `/chat/stream` envelope as a voice note: the text itself is the
+ * `message`, with no file items. Used by the `chat.send_text` tool, so a Muse outside the phone can put a
+ * text message into this phone's dedicated Muse chat instead of the owner having to speak it.
+ */
+object MuseTextMessage {
+    fun body(chat: UUID, nodeId: String, text: String): ByteArray {
+        val body = buildJsonObject {
+            put("session_id", JsonPrimitive(chat.toString()))
+            put("node_id", JsonPrimitive(nodeId))
+            put("message", JsonPrimitive(text))
+            put("output_modality", JsonPrimitive("text"))
+            put("device", JsonPrimitive("mcu-wearable"))
+            put("items", JsonArray(emptyList()))
+        }
+        return MuseJson.sorted(body).encodeToByteArray()
+    }
+}
+
 /** Muse's answer to the note: the note's own message id, and the message it continues. */
 data class MuseChatAck(val noteId: String, val parentId: String) {
     companion object {

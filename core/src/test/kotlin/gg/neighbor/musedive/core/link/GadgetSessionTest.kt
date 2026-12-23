@@ -64,7 +64,7 @@ class GadgetSessionTest {
         assertEquals("musedive-android", p.string("model_id"))
         assertEquals("MuseDive Android", p.obj("metadata")!!.string("model_name"))
         assertEquals(false, p.boolean("is_wakeup_supported"))
-        assertEquals(GadgetToolsTest.IPHONE_TOOLS, p.obj("commands_v2")!!.keys)
+        assertEquals(GadgetToolsTest.IPHONE_TOOLS + GadgetToolsTest.ANDROID_EXTRA_TOOLS, p.obj("commands_v2")!!.keys)
         assertFalse(session.isRegistered)
         vm.ackRegister()
         vm.sendControl(buildJsonObject { put("event", JsonPrimitive("link.unpaired")) })

@@ -57,6 +57,17 @@ class MuseVoiceTest {
     }
 
     @Test
+    fun textMessageBodyCarriesTheTextAndNoFile() {
+        val json = MuseJson.parseObject(MuseTextMessage.body(chat, "gadget-000000", "メモを開いて"))!!
+        assertEquals(chat.toString(), json.string("session_id"))
+        assertEquals("gadget-000000", json.string("node_id"))
+        assertEquals("メモを開いて", json.string("message"))
+        assertEquals("text", json.string("output_modality"))
+        assertEquals("mcu-wearable", json.string("device"))
+        assertEquals(0, json["items"]!!.jsonArray.size)
+    }
+
+    @Test
     fun ackParsing() {
         assertEquals(MuseChatAck("m1", "p0"), MuseChatAck.parse("""{"result":{"message_id":"m1","reply_to_message_id":"p0"}}""".encodeToByteArray()))
         assertEquals(MuseChatAck("m2", ""), MuseChatAck.parse("""{"message_id":"m2"}""".encodeToByteArray()))

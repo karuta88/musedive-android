@@ -12,15 +12,22 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 /**
- * The tool surface must stay identical to MuseDive for iPhone's `MuseBridge.registeredCommands()` so the same Muse
- * instructions work on both phones. The table below is copied from the iPhone app (names, parameter names, types,
- * required or optional, timeouts).
+ * The iPhone tool surface must stay identical to MuseDive for iPhone's `MuseBridge.registeredCommands()` so the
+ * same Muse instructions work on both phones. The iPhone table below is copied from the iPhone app (names,
+ * parameter names, types, required or optional, timeouts); Android-only additions live in their own table.
  */
 class GadgetToolsTest {
     companion object {
         val IPHONE_TOOLS = setOf(
             "camera.capture", "phone.screen", "phone.tap", "phone.type", "phone.key", "phone.swipe", "phone.open",
             "phone.home", "phone.back", "phone.run", "device.health", "device.guide",
+        )
+
+        /** Android-only additions on top of the iPhone surface. */
+        val ANDROID_EXTRA_TOOLS = setOf("chat.send_text")
+
+        private val ANDROID_EXTRA_PARAMS: Map<String, Triple<Map<String, String>, Map<String, String>, Int>> = mapOf(
+            "chat.send_text" to Triple(mapOf("text" to "string"), emptyMap(), 120000),
         )
 
         private val IPHONE_PARAMS: Map<String, Triple<Map<String, String>, Map<String, String>, Int>> = mapOf(
@@ -47,8 +54,8 @@ class GadgetToolsTest {
 
     @Test
     fun namesParametersAndTimeoutsMatchTheIphone() {
-        assertEquals(IPHONE_TOOLS, GadgetTools.names)
-        for ((name, spec) in IPHONE_PARAMS) {
+        assertEquals(IPHONE_TOOLS + ANDROID_EXTRA_TOOLS, GadgetTools.names)
+        for ((name, spec) in IPHONE_PARAMS + ANDROID_EXTRA_PARAMS) {
             val tool = GadgetTools.commands[name]!!.jsonObject
             assertEquals(spec.first, types(tool["required"]?.jsonObject), "$name required")
             assertEquals(spec.second, types(tool["optional"]?.jsonObject), "$name optional")

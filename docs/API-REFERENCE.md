@@ -10,8 +10,8 @@ answers with `link.result`.
 - **Authentication**: the gadget link itself (Noise XX handshake with the pairing record's node key and access
   token). There is no other way in: no exported activity, service or broadcast accepts commands.
 - **Compatibility**: names, parameter names, defaults and timeouts are those of MuseDive for iPhone, so Muse
-  instructions written for the iPhone keep working. Android-only additions are optional result keys. No breaking
-  change so far.
+  instructions written for the iPhone keep working. Android-only additions are optional result keys and one
+  extra tool, `chat.send_text`. No breaking change so far.
 - **Coordinates** are dp with (0, 0) at the top-left of the whole display (status bar included).
 - **Result shape**: `{"ok": true, "payload": {…}}` or `{"ok": false, "error": "…", "payload": {…}}`. Results stay
   inside Muse's 256 KiB control budget (`LinkResult`).
@@ -123,3 +123,20 @@ Payload: `ready`, `platform: "android"`, `sdk_int`, `accessibility_enabled`, `sc
 ### `device.guide` (15 s)
 
 Payload: `format: "markdown"`, `guide`: how to see and operate apps on this phone (`core/link/DeviceGuide.kt`).
+
+### `chat.send_text` (120 s, Android only)
+
+Param: `text` (required, up to 2000 characters). Sends the text as a written turn into this phone's dedicated
+MuseDive chat — the same chat a spoken turn goes to — and waits for that chat's Muse to finish answering
+(same reply timing as a voice turn: up to 60 s to start, ending 4 s after the last reply). The replies are
+spoken and shown on the phone as usual, and also returned here. Payload: `sent: true`, `reply_count`,
+`replies` (each finished reply, in order; empty when Muse stayed silent, which is still `ok`). Errors:
+`chat.send_text requires text`, `chat.send_text text is too long (max 2000 characters)`, `paused by the owner`,
+`a voice turn is already in progress`, `a text turn is already in progress`, `MuseDive is not connected to
+Muse`, `chat.send_text failed: <reason>`.
+
+This command deliberately bypasses the phone-command queue in `MuseLinkService`: the turn's Muse calls
+`phone.*` commands while it answers, and a queued turn would wait on itself. For the same reason a turn in
+progress refuses a second one, so the MuseDive chat's own Muse cannot delegate to itself. Unlike the phone
+commands it does not need the accessibility service or read the screen, so the blocked-app screen check does
+not apply; the owner's pause still does.

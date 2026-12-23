@@ -88,6 +88,14 @@ object GadgetTools {
         tool("device.health",
             "Report Android MuseDive status: the accessibility service, screenshots, input method access, the Muse link and the screen size in dp.", 15000)
         tool("device.guide", "Return the Markdown guide explaining how to see and operate any app on this Android phone.", 15000)
+        // Android-only addition (not on iPhone): a written turn into this phone's dedicated Muse chat.
+        tool("chat.send_text",
+            "Send a text message into this phone's dedicated MuseDive chat, as if the owner had spoken it, and wait for " +
+                "the replies. The replies are also spoken and shown on the phone, and are returned here as payload.replies. " +
+                "Use this to hand the phone's Muse a task or question in writing, from another chat or session. The Muse " +
+                "in that chat may use the phone tools while it answers. Do not call this from inside a MuseDive turn " +
+                "itself, and do not use it for messages the owner should write themselves.", 120000,
+            required = { param("text", "string", "The message to send, exactly as written (Japanese and emoji included). Up to 2000 characters.") })
     }
 
     val names: Set<String> get() = commands.keys
