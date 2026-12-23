@@ -65,13 +65,31 @@ class TurnSlotTest {
             return next
         }
 
-        /** Muse opens the chat, takes the message and answers it. */
-        suspend fun answer(reply: String) {
+        /** A spoken turn, from the recorded note on, run as the app runs it. */
+        fun speak(): TurnSlot.Turn {
+            val turn = TurnSlot.Turn()
+            assertNull(slot.begin(turn, null, byOwner = true) {
+                VoiceTurn(session, {}, { slot.say(turn, it) {} }, { scope.testScheduler.currentTime }).run(chat, "gadget-1", ShortArray(160))
+                slot.museDone(turn)
+                slot.speechEnds()
+            })
+            return turn
+        }
+
+        /** Muse opens the chat and takes the message; the result is the stream its replies come on. */
+        suspend fun take(): Long {
             val opened = vm.requests.receive().streamId
             vm.sendFrame(MuseServiceFrame(opened, Payload.Response(MuseApplicationResponse(200))))
             val ack = """{"result":{"message_id":"m1","session_id":"$chat","is_thread":true}}"""
             vm.sendFrame(MuseServiceFrame(vm.requests.receive().streamId,
                 Payload.Response(MuseApplicationResponse(200, body = ack.encodeToByteArray(), endBody = true))))
+            return opened
+        }
+
+        /** Muse takes the message and answers it. */
+        suspend fun answer(reply: String) = reply(take(), reply)
+
+        suspend fun reply(opened: Long, reply: String) {
             val row = """{"type":"event","event":"message.assistant","session_id":"$chat","payload":""" +
                 """{"message_id":"a1","reply_to_message_id":"m1","display_text":"$reply"}}"""
             vm.sendFrame(MuseServiceFrame(opened, Payload.Body(MuseBodyChunk((row + "\n").encodeToByteArray(), false))))
@@ -139,6 +157,26 @@ class TurnSlotTest {
         assertFalse(rig.voice.speaking.value)
         assertEquals(1, rig.idle, "the turn is over")
         assertEquals(true, turn.result().boolean("ok"), "what the caller was told stays")
+    }
+
+    @Test
+    fun aSpokenTurnWaitingForMuseStaysQuietAfterStop() = runTest {
+        val rig = rig()
+        val turn = rig.speak()
+        val opened = rig.take()
+        delay(1_000)
+        assertEquals(0, rig.idle, "it waits for Muse's answer")
+
+        rig.slot.stop()
+        assertEquals(1, rig.idle, "at once: the next talk press starts a new turn")
+        var shown = false
+        assertFalse(rig.slot.say(turn, "間に合わなかった返事") { shown = true })
+        rig.reply(opened, "遅れて来た返事")
+        delay(1_000)
+        assertFalse(shown)
+        assertTrue(rig.voice.said.isEmpty())
+        assertEquals(1, rig.idle)
+        assertNull(rig.slot.begin(TurnSlot.Turn(), null, byOwner = false) {}, "it keeps no other out")
     }
 
     @Test

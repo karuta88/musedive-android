@@ -119,7 +119,7 @@ class TalkController(
         return true
     }
 
-    /** The owner paused MuseDive or pressed Stop: the phone goes quiet, and a written turn ends with what runs on it. */
+    /** The owner paused MuseDive or pressed Stop: the turn ends with what runs on the phone, and the phone goes quiet. */
     fun stop() = slot.stop()
 
     private fun startTurn() {
@@ -149,7 +149,9 @@ class TalkController(
     }
 
     private suspend fun runTurn(turn: TurnSlot.Turn) {
-        status.talk.value = TalkPhase.PREPARING
+        // A turn stopped between two steps must not put its phase over the next turn's.
+        fun phase(now: TalkPhase) = slot.whenCurrent(turn) { status.talk.value = now }
+        phase(TalkPhase.PREPARING)
         if (!recorder.permitted()) return tell(R.string.talk_no_mic)
         val live = withTimeoutOrNull(CONNECT_WAIT_MS) {
             while (session()?.isRegistered != true) delay(POLL_MS)
@@ -160,11 +162,11 @@ class TalkController(
         val chat = context.museDive.prefs.voiceChat() ?: return tell(R.string.talk_failed)
         audio.requestAudioFocus(listenFocus)
         Tones.listen()
-        status.talk.value = TalkPhase.LISTENING
+        phase(TalkPhase.LISTENING)
         val note = recorder.record() ?: return tell(R.string.talk_no_mic)
         audio.abandonAudioFocusRequest(listenFocus)
         if (!note.heardSpeech) return tell(R.string.talk_nothing_heard)
-        status.talk.value = TalkPhase.SENDING
+        phase(TalkPhase.SENDING)
         status.heard.value = ""
         val outcome = VoiceTurn(
             session = live,

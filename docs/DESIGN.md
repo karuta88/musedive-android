@@ -371,8 +371,9 @@ returned. Differences from 8.3:
   the caller needs the outcome. `VoiceTurn` watches the link's tool calls (`ToolCalls`) and Muse's `agent.status` and
   `task.status` rows, as the SDK's `MuseTurn` does.
 - The caller hears back within the tool's timeout in any case; the turn goes on without it.
-- There is one turn at a time (`TurnSlot`). The owner's talk press, Pause or Stop ends a written turn, also when only
-  its speech is left. Pause and Stop silence the phone whatever turn the speech belongs to.
+- There is one turn at a time (`TurnSlot`). The owner's talk press ends a written turn, also when only its speech is
+  left. Pause and Stop end any turn, spoken or written: listening stops without sending, and a reply that comes later
+  is neither shown nor spoken.
 
 The owner starts the same turn from the home screen's text field. It takes the place of the turn before, as a talk
 press does. The field shows while the link runs, and can send once the link is up. Words that never reached Muse come

@@ -80,13 +80,17 @@ class TurnSlot(private val scope: CoroutineScope, private val voice: Voice, priv
         voice.speaking.first { !it }
     }
 
-    /** The owner paused MuseDive or pressed Stop: the phone goes quiet, and a written turn ends, also while it is spoken. */
+    /**
+     * The owner paused MuseDive or pressed Stop: the turn ends, spoken or written, whether it listens, waits for Muse
+     * or is only spoken any more. The phone goes quiet and stays so: a reply that comes later is not said.
+     */
     fun stop(): Unit = synchronized(lock) {
         current?.let { turn ->
-            turn.written?.let {
-                it.stopped("stopped by the owner")
-                turn.job?.cancel()
-            }
+            // Idle at once, not when the turn has wound up: a talk press right after this starts a new turn.
+            current = null
+            turn.written?.stopped("stopped by the owner")
+            turn.job?.cancel()
+            onIdle()
         }
         hush()
     }
