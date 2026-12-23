@@ -64,7 +64,7 @@ class MuseVoiceTest {
         assertEquals("メモを開いて", json.string("message"))
         assertEquals("text", json.string("output_modality"))
         assertEquals("mcu-wearable", json.string("device"))
-        assertEquals(0, json["items"]!!.jsonArray.size)
+        assertFalse("items" in json, "Muse reads only the items of a request that has them")
     }
 
     @Test
@@ -117,6 +117,37 @@ class MuseVoiceTest {
         quick.accept(row("""{"type":"event","payload":{"event":"delta.text_append","message_id":"q1","text":"はい。"}}""")!!)
         quick.accept(row("""{"type":"event","payload":{"event":"delta.message_done","message_id":"q1"}}""")!!)
         assertEquals(listOf("はい。"), quick.acknowledged(MuseChatAck("n1", "")))
+    }
+
+    @Test
+    fun workingFollowsRepliesToolCallsAndMusesReports() {
+        fun MuseChatTurn.see(event: String, fields: String) = accept(row("""{"type":"event","event":"$event","payload":{$fields}}""")!!)
+        val plain = MuseChatTurn()
+        plain.acknowledged(MuseChatAck("m1", "p0"))
+        plain.see("agent.status", """"activity_code":"online"""")
+        assertTrue(plain.working, "idle before the first answer is not the end")
+        plain.see("message.assistant", """"message_id":"a1","reply_to_message_id":"m1","display_text":"開きます。"""")
+        assertFalse(plain.working)
+        plain.acting()
+        assertTrue(plain.working, "a tool call after a reply: more is to come")
+        plain.see("message.assistant", """"message_id":"a2","reply_to_message_id":"m1","display_text":"開きました。"""")
+        assertFalse(plain.working)
+
+        val reported = MuseChatTurn()
+        reported.acknowledged(MuseChatAck("m1", "p0"))
+        reported.see("agent.status", """"activity_code":"thinking"""")
+        reported.see("message.assistant", """"message_id":"a1","reply_to_message_id":"m1","display_text":"調べます。"""")
+        assertTrue(reported.working, "Muse says it is still thinking")
+        reported.see("agent.status", """"activity_code":"idle","reply_to_message_id":"someone-else"""")
+        assertTrue(reported.working, "another request's report")
+        reported.see("agent.status", """"activity_code":"idle"""")
+        assertFalse(reported.working)
+        reported.see("task.status", """"task_id":"t1","status":"running"""")
+        reported.see("task.status", """"task_id":"t0","status":"completed"""")
+        reported.see("agent.status", """"activity_code":"idle"""")
+        assertTrue(reported.working, "its own task still runs")
+        reported.see("task.status", """"task_id":"t1","status":"failed"""")
+        assertFalse(reported.working)
     }
 
     private fun tone(peak: Int) = ShortArray(1600) { (peak * sin(it * 0.08)).toInt().toShort() }

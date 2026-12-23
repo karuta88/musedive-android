@@ -84,7 +84,7 @@ file-by-file lists, kept current, are in [core/README.md](../core/README.md) and
 - `link/` `GadgetSession.kt` (handshake → control stream → `link.register` → invoke loop), `GadgetConnection.kt`
   (backoff, 401 refresh, outcomes), `GadgetTools.kt` (`commands_v2` definitions), `DeviceGuide.kt`, `MuseApi.kt`
   (REST requests and replies), `LinkResult.kt` (result shapes and the 256 KiB budget), `SideStreams.kt`,
-  `VoiceTurn.kt`, `UploadForm.kt` (multipart body for `/fs/upload`), `LinkInterfaces.kt` (`LinkSocket`, `MuseHttp`).
+  `VoiceTurn.kt`, `TextTurn.kt` and `ToolCalls.kt` (`chat.send_text`), `UploadForm.kt` (multipart body for `/fs/upload`), `LinkInterfaces.kt` (`LinkSocket`, `MuseHttp`).
 - `pairing/` `PairingResponder.kt` (the BLE message state machine of `Scripts/muse-pair.swift`, without
   CoreBluetooth), `PairingFile.kt` (parse and validate an imported file), `PairingCheck.kt` (check a pairing with
   Muse before saving it).
@@ -360,6 +360,17 @@ Android only lets a foreground service use the microphone if it was started whil
    device locale; markdown stripped with `FinishNotice.message` rules) with `GAIN_TRANSIENT_MAY_DUCK`.
 5. The turn ends 4 s after the last reply or 60 s without one (`replyTimeout`, `settleAfterReply`). Muse's
    `phone.*` calls during the turn run normally; recording never overlaps them.
+
+### 8.4 A written turn
+
+`chat.send_text` (Android only) lets a Muse in another chat hand this phone's chat a task in writing. `TextTurn` sends
+it over the same session and side chat as a spoken turn, without the microphone; the replies are spoken, shown and
+returned. Differences from 8.3:
+- It ends when Muse is done, not 4 s after its first reply: "opening it now" is followed by minutes of tool calls, and
+  the caller needs the outcome. `VoiceTurn` watches the link's tool calls (`ToolCalls`) and Muse's `agent.status` and
+  `task.status` rows, as the SDK's `MuseTurn` does.
+- The caller hears back within the tool's timeout in any case; the turn goes on without it.
+- There is one turn at a time. The owner's talk press, Pause or Stop ends a written turn.
 
 ## 9. Working and finished cues
 

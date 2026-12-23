@@ -58,6 +58,8 @@ Press the talk button, speak, and Muse acts on the phone; the screen you are on 
 you get "Muse" with its last answer, or "Done ✓". **Details** shows each setup item, the pairing, the last
 commands (name, result and how long each took; never screen text) and the list of apps MuseDive must never read or touch.
 
+**Asking in writing.** From another Muse chat you can hand this dedicated chat a task as text (`chat.send_text`): in the Muse app, ask for example "use `chat.send_text` on MuseDive Android to send: open Notes and write milk". The Muse on the phone operates the apps, speaks its replies, and the result goes back to the chat you asked from. A talk press, **Pause** or **Stop** ends it at any time.
+
 New voice requests share one dedicated Muse side chat on this installation. Restarting the app or reconnecting keeps the same chat. Clearing app data or reinstalling starts a new one. Existing main chat messages stay where they are.
 
 ## Pair with Muse

@@ -21,7 +21,7 @@ Package `gg.neighbor.musedive` under `src/main/kotlin/gg/neighbor/musedive/`:
 | `link/MuseLinkService.kt` | Foreground service: gadget link, reconnection, command dispatcher, talk controller, notification |
 | `link/OkHttpLink.kt` | WebSocket and HTTPS for core's link interfaces |
 | `link/PairingStore.kt` | Pairing record encrypted with an Android Keystore AES-GCM key |
-| `talk/TalkController.kt`, `TalkTrigger.kt` | One voice turn (record → Muse → spoken replies) and the press rules |
+| `talk/TalkController.kt`, `TalkTrigger.kt` | One turn at a time: spoken (record → Muse → spoken replies) or written (`chat.send_text`); the press rules |
 | `talk/VoiceRecorder.kt`, `ReplySpeaker.kt` | Microphone capture with end-of-speech; text-to-speech |
 | `talk/TalkActivity.kt`, `TalkTileService.kt` | Invisible, non-exported trampoline that lets the service use the microphone (the exported `AssistEntry` alias is the Assist entry); Quick Settings tile |
 | `cue/Notifications.kt`, `WorkNotifier.kt`, `Tones.kt` | Channels and notifications; "Muse is working…" and "Done ✓"; short tones |

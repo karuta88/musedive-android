@@ -11,15 +11,15 @@ import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
 import gg.neighbor.musedive.R
+import gg.neighbor.musedive.core.command.Params
 import gg.neighbor.musedive.core.cue.TalkPhase
 import gg.neighbor.musedive.core.cue.TalkPress
 import gg.neighbor.musedive.core.link.GadgetSession
 import gg.neighbor.musedive.core.link.LinkResult
+import gg.neighbor.musedive.core.link.TextTurn
 import gg.neighbor.musedive.core.link.VoiceTurn
 import gg.neighbor.musedive.cue.Tones
 import gg.neighbor.musedive.museDive
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -27,14 +27,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 
 /**
  * A spoken turn with Muse, started by any talk trigger: listen, send the note over the gadget's own session, speak
  * the replies (DESIGN.md 8.3). A press while Muse answers starts a new turn; Muse's work on the phone goes on.
+ * Muse can also start a written turn from another chat (8.4).
  */
 class TalkController(
     private val context: Context,
@@ -51,8 +49,13 @@ class TalkController(
         .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).build())
         .build()
     private val turns = AtomicInteger(0)
+    /** Guards the three below: the owner's presses come on the main thread, Muse's calls on the link's. */
+    private val lock = Any()
     private var turn: Job? = null
-    private val textTurnBusy = AtomicBoolean(false)
+    /** The turn Muse has not finished answering, or 0. */
+    private var waiting = 0
+    /** That turn, when it is a written one. */
+    private var written: TextTurn? = null
 
     fun press() {
         when (TalkPress.action(status.talk.value)) {
@@ -62,90 +65,111 @@ class TalkController(
     }
 
     fun shutdown() {
-        turn?.cancel()
+        synchronized(lock) { turn?.cancel() }
         speaker.shutdown()
     }
 
     /**
-     * The `chat.send_text` tool, called by a Muse outside the phone: run a written turn in the same dedicated
-     * chat a spoken turn uses, speak and show the replies as usual, and hand the replies back to the caller.
-     * This runs outside the phone-command queue on purpose: the chat's Muse may call phone tools while it
-     * answers, and those must not wait behind this turn. A turn already in progress (voice or text) refuses a
-     * second one, which also stops the chat's own Muse from delegating to itself.
+     * The `chat.send_text` tool: a written turn in the same chat a spoken one uses, its replies spoken and shown as
+     * usual and handed back to the caller ([TextTurn]). It is refused while another turn waits for Muse; once only
+     * speech is left of that one, it may start. The owner comes first: a talk press, Pause or Stop ends it.
      */
     suspend fun sendTextFromMuse(params: JsonObject): JsonObject {
-        val text = (params["text"] as? JsonPrimitive)?.content?.trim().orEmpty()
-        if (text.isEmpty()) return LinkResult.error("chat.send_text requires text")
-        if (text.length > MAX_TEXT_LENGTH) return LinkResult.error("chat.send_text text is too long (max $MAX_TEXT_LENGTH characters)")
+        val text = Params(params).string("text").orEmpty()
+        TextTurn.problem(text)?.let { return LinkResult.error(it) }
         val prefs = context.museDive.prefs
         if (prefs.policy.value.paused || !prefs.agreed.value) return LinkResult.error("paused by the owner")
-        if (turn?.isActive == true) return LinkResult.error("a voice turn is already in progress")
-        if (!textTurnBusy.compareAndSet(false, true)) return LinkResult.error("a text turn is already in progress")
-        try {
-            val live = withTimeoutOrNull(CONNECT_WAIT_MS) {
-                while (session()?.isRegistered != true) delay(POLL_MS)
-                session()
+        val live = session()?.takeIf { it.isRegistered }
+        val node = nodeId()
+        if (live == null || node == null) return LinkResult.error("MuseDive is not connected to Muse")
+        val chat = prefs.voiceChat() ?: return LinkResult.error("chat.send_text failed: this phone's chat could not be saved")
+        val started = synchronized(lock) {
+            if (waiting != 0) {
+                return LinkResult.error(if (written != null) "a text turn is already in progress" else "a voice turn is already in progress")
             }
-            val node = nodeId()
-            if (live == null || node == null) return LinkResult.error("MuseDive is not connected to Muse")
-            val chat = prefs.voiceChat() ?: return LinkResult.error("chat.send_text failed")
             val id = turns.incrementAndGet()
-            status.heard.value = text
-            status.talk.value = TalkPhase.SENDING
-            val replies = CopyOnWriteArrayList<String>()
-            try {
-                val outcome = VoiceTurn(
-                    session = live,
-                    onHeard = { heard ->
-                        status.heard.value = heard
-                        if (status.talk.value == TalkPhase.SENDING) status.talk.value = TalkPhase.THINKING
-                    },
-                    onReply = { replyText ->
-                        replies += replyText
-                        status.reply.value = replyText
-                        onReply(replyText)
-                        status.talk.value = TalkPhase.ANSWERING
-                        scope.launch { speaker.speak(replyText) }
-                    },
-                ).runText(chat, node, text)
-                // Let the last reply be heard to the end before the turn is over.
-                delay(SPEECH_START_MS)
-                speaker.speaking.first { !it }
-                return when (outcome) {
-                    is VoiceTurn.Outcome.Replied, VoiceTurn.Outcome.NoReply -> LinkResult.ok(buildJsonObject {
-                        put("sent", JsonPrimitive(true))
-                        put("reply_count", JsonPrimitive(replies.size))
-                        put("replies", JsonArray(replies.map { JsonPrimitive(it) }))
-                    })
-                    is VoiceTurn.Outcome.Failed -> LinkResult.error(
-                        "chat.send_text failed: ${outcome.reason}" + if (outcome.httpStatus != 0) " (HTTP ${outcome.httpStatus})" else "",
-                    )
-                }
-            } finally {
-                if (turns.get() == id) status.talk.value = TalkPhase.IDLE
+            val next = TextTurn(live, chat, node, text, onHeard = { heard(id, it) }, onReply = { replied(id, it) })
+            begin(id, next) {
+                status.heard.value = next.text
+                status.talk.value = TalkPhase.SENDING
+                next.run()
+                museDone(id)
+                speechEnds()
             }
-        } finally {
-            textTurnBusy.set(false)
+            next
+        }
+        return started.result()
+    }
+
+    /** The owner paused MuseDive or pressed Stop: a written turn ends with what runs on the phone. */
+    fun stopWritten() {
+        synchronized(lock) {
+            val stopping = written ?: return
+            stopping.stopped("stopped by the owner")
+            turn?.cancel()
         }
     }
 
     private fun startTurn() {
         speaker.stop()
-        turn?.cancel()
-        val id = turns.incrementAndGet()
-        turn = scope.launch {
-            try {
-                runTurn(id)
-            } finally {
-                audio.abandonAudioFocusRequest(listenFocus)
-                if (turns.get() == id) status.talk.value = TalkPhase.IDLE
+        synchronized(lock) {
+            written?.stopped("interrupted: the owner started to talk")
+            val id = turns.incrementAndGet()
+            begin(id, null) {
+                try {
+                    runTurn(id)
+                } finally {
+                    audio.abandonAudioFocusRequest(listenFocus)
+                }
             }
         }
     }
 
+    /** Makes [work] the current turn, ending the one before; called with [lock] held. */
+    private fun begin(id: Int, text: TextTurn?, work: suspend () -> Unit) {
+        turn?.cancel()
+        waiting = id
+        written = text
+        // On completion rather than in a finally: a turn cancelled before it ran must be cleared away too.
+        turn = scope.launch { work() }.also { job ->
+            job.invokeOnCompletion {
+                text?.stopped("the turn ended early")
+                synchronized(lock) {
+                    museDone(id)
+                    if (turns.get() == id) status.talk.value = TalkPhase.IDLE
+                }
+            }
+        }
+    }
+
+    /** Muse owes turn [id] nothing more; from here on it is only spoken to its end. */
+    private fun museDone(id: Int) = synchronized(lock) {
+        if (waiting == id) {
+            waiting = 0
+            written = null
+        }
+    }
+
+    private fun heard(id: Int, words: String) {
+        status.heard.value = words
+        if (turns.get() == id && status.talk.value == TalkPhase.SENDING) status.talk.value = TalkPhase.THINKING
+    }
+
+    private fun replied(id: Int, text: String) {
+        status.reply.value = text
+        onReply(text)
+        if (turns.get() == id) status.talk.value = TalkPhase.ANSWERING
+        scope.launch { speaker.speak(text) }
+    }
+
+    /** Lets the last reply be heard to the end before the turn is over. */
+    private suspend fun speechEnds() {
+        delay(SPEECH_START_MS)
+        speaker.speaking.first { !it }
+    }
+
     private suspend fun runTurn(id: Int) {
         status.talk.value = TalkPhase.PREPARING
-        if (textTurnBusy.get()) return tell(R.string.talk_failed)
         if (!recorder.permitted()) return tell(R.string.talk_no_mic)
         val live = withTimeoutOrNull(CONNECT_WAIT_MS) {
             while (session()?.isRegistered != true) delay(POLL_MS)
@@ -164,21 +188,12 @@ class TalkController(
         status.heard.value = ""
         val outcome = VoiceTurn(
             session = live,
-            onHeard = { heard ->
-                status.heard.value = heard
-                if (turns.get() == id && status.talk.value == TalkPhase.SENDING) status.talk.value = TalkPhase.THINKING
-            },
-            onReply = { text ->
-                status.reply.value = text
-                onReply(text)
-                if (turns.get() == id) status.talk.value = TalkPhase.ANSWERING
-                scope.launch { speaker.speak(text) }
-            },
+            onHeard = { heard(id, it) },
+            onReply = { replied(id, it) },
         ).run(chat, node, note.pcm)
+        museDone(id)
         if (outcome is VoiceTurn.Outcome.Failed) tell(R.string.talk_failed)
-        // Let the last reply be heard to the end before the turn is over.
-        delay(SPEECH_START_MS)
-        speaker.speaking.first { !it }
+        speechEnds()
     }
 
     private fun tell(message: Int) {
@@ -191,7 +206,5 @@ class TalkController(
         const val POLL_MS = 200L
         /** Text-to-speech takes a moment to report that it started speaking. */
         const val SPEECH_START_MS = 500L
-        /** Longest message `chat.send_text` accepts; a turn is a message, not a document. */
-        const val MAX_TEXT_LENGTH = 2_000
     }
 }
