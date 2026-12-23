@@ -25,6 +25,7 @@ object DeviceGuide {
         - Text entries may carry `editable`, `focused`, `checked`, `selected`, `hint` (a field's placeholder) and `password` (a password field: its content is never read, but you may type into it when the user asks).
         - The phone must be unlocked; MuseDive cannot operate the lock screen.
         - Commands need MuseDive's accessibility service to be on. Call `device.health` if an action reports not ready. The owner can pause MuseDive or block apps; such commands fail with a message saying so.
+        - `chat.send_text` hands a whole task, in writing, to the Muse in this phone's own MuseDive chat and returns its replies. It is for other chats; in the MuseDive chat itself, use the phone tools directly.
         - Never assume a previous screen layout is still open; apps reopen wherever they were left.
     """.trimIndent()
 }

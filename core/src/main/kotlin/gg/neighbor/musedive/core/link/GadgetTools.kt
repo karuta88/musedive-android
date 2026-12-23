@@ -17,6 +17,8 @@ import kotlinx.serialization.json.jsonPrimitive
  */
 object GadgetTools {
     const val SCREEN_UPLOAD_PATH = "gadget-data/android-screen.jpg"
+    /** A written turn in this phone's own chat ([TextTurn]); the app answers it outside the phone-command queue. */
+    const val SEND_TEXT = "chat.send_text"
 
     private const val RESULT =
         " Waits for the screen to settle. Returns screen texts, settled and, when known, screen_changed."
@@ -88,6 +90,14 @@ object GadgetTools {
         tool("device.health",
             "Report Android MuseDive status: the accessibility service, screenshots, input method access, the Muse link and the screen size in dp.", 15000)
         tool("device.guide", "Return the Markdown guide explaining how to see and operate any app on this Android phone.", 15000)
+        // Android-only addition (not on iPhone): a written turn into this phone's dedicated Muse chat.
+        tool(SEND_TEXT,
+            "Give the Muse in this phone's own MuseDive chat a task in writing, as if the owner had spoken it, and wait " +
+                "until it is done. That Muse operates the phone's apps with the phone tools; its replies are spoken and " +
+                "shown on the phone and returned in payload.replies. finished=false means it is still working: later " +
+                "replies are only spoken. Never repeat a message whose result says sent=true, or it may be done twice. " +
+                "Only for use from another chat: inside the MuseDive chat, call the phone tools directly.", 120000,
+            required = { param("text", "string", "The task or question, sent exactly as written. Up to ${TextTurn.MAX_LENGTH} characters.") })
     }
 
     val names: Set<String> get() = commands.keys

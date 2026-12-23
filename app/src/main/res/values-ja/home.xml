@@ -5,6 +5,9 @@
     <string name="home_phase_paused">操作を一時停止中</string>
     <string name="home_phase_working">Muse が操作中</string>
     <string name="home_send">送る</string>
+    <string name="write_label">Muse に文字で頼む</string>
+    <string name="write_not_sent">送れませんでした。文章は入力欄に戻しました。</string>
+    <string name="write_unconfirmed">Muse から返事がありません。届いている場合があるので、確かめてから送り直してください。</string>
     <string name="home_start">準備して待機</string>
     <string name="avatar_show">アバターを表示</string>
     <string name="avatar_hide">アバターをしまう</string>

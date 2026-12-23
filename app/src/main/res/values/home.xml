@@ -5,6 +5,9 @@
     <string name="home_phase_paused">Access paused</string>
     <string name="home_phase_working">Muse is working</string>
     <string name="home_send">Send</string>
+    <string name="write_label">Ask Muse in writing</string>
+    <string name="write_not_sent">Not sent. Your text is back in the field.</string>
+    <string name="write_unconfirmed">Muse didn\'t answer. It may still have your message, so check before sending it again.</string>
     <string name="home_start">Prepare and wait</string>
     <string name="avatar_show">Show the avatar</string>
     <string name="avatar_hide">Put the avatar away</string>

@@ -40,6 +40,8 @@ class AppStatus {
     val talk = MutableStateFlow(TalkPhase.IDLE)
     val heard = MutableStateFlow("")
     val reply = MutableStateFlow("")
+    /** Typed words that never reached Muse, on their way back to the home screen's field. */
+    val unsent = MutableStateFlow<String?>(null)
     /** Muse is acting on the phone: from its first command of a job until the finished notice. */
     val working = MutableStateFlow(false)
     /** A finished notice shown inside the app while it is in front, instead of a notification. */

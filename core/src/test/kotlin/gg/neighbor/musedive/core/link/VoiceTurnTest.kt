@@ -123,6 +123,30 @@ class VoiceTurnTest {
         assertTrue(vm.requests.tryReceive().isFailure)
     }
 
+    @Test
+    fun aTextTurnSendsTheTextAsTheMessageAndCollectsReplies() = runTest {
+        val (vm, session) = connected()
+        val replies = mutableListOf<String>()
+        val turn = VoiceTurn(session, {}, { replies += it }, nowMs = { testScheduler.currentTime })
+        val outcome = async { turn.runText(chat, "gadget-abc123", "メモを開いて") }
+
+        val subscribe = vm.requests.receive()
+        assertEquals("/chat/subscribe", subscribe.request.path)
+        vm.sendFrame(MuseServiceFrame(subscribe.streamId, Payload.Response(MuseApplicationResponse(200))))
+        val sent = vm.requests.receive()
+        assertEquals("/chat/stream", sent.request.path)
+        val bodyText = sent.request.body.decodeToString()
+        assertTrue("\"message\":\"メモを開いて\"" in bodyText, bodyText)
+        assertTrue("data_base64" !in bodyText, bodyText)
+        vm.sendFrame(MuseServiceFrame(sent.streamId, Payload.Response(MuseApplicationResponse(200,
+            body = ack.encodeToByteArray(), endBody = true))))
+        vm.sendFrame(MuseServiceFrame(subscribe.streamId, Payload.Body(MuseBodyChunk(
+            row("""{"type":"event","session_id":"$chat","payload":{"event":"message.assistant","message_id":"a1","reply_to_message_id":"m1","display_text":"開きました。"}}"""), false))))
+
+        assertEquals(VoiceTurn.Outcome.Replied(1), outcome.await())
+        assertEquals(listOf("開きました。"), replies)
+    }
+
     @Test fun refusedSubscriptionNeverSendsToMain() = runTest {
         val (vm, session) = connected()
         val result = async { VoiceTurn(session, {}, {}).run(chat, "node", ShortArray(1)) }

@@ -46,6 +46,24 @@ object MuseVoiceNote {
     }
 }
 
+/**
+ * A written turn with Muse (the `chat.send_text` tool): the `/chat/stream` body the SDK's gadgets send for dictated
+ * words. The text is the `message` and there is no `items` key, because Muse reads only the items of a request that
+ * has them. `mcu-wearable` stays although nobody spoke: the phone reads the replies aloud, so they should be short.
+ */
+object MuseTextMessage {
+    fun body(chat: UUID, nodeId: String, text: String): ByteArray {
+        val body = buildJsonObject {
+            put("session_id", JsonPrimitive(chat.toString()))
+            put("node_id", JsonPrimitive(nodeId))
+            put("message", JsonPrimitive(text))
+            put("output_modality", JsonPrimitive("text"))
+            put("device", JsonPrimitive("mcu-wearable"))
+        }
+        return MuseJson.sorted(body).encodeToByteArray()
+    }
+}
+
 /** Muse's answer to the note: the note's own message id, and the message it continues. */
 data class MuseChatAck(val noteId: String, val parentId: String) {
     companion object {
@@ -66,6 +84,9 @@ data class MuseChatRow(
     val replyTo: String = "",
     val text: String = "",
     val ready: Boolean = true,
+    val status: String = "",
+    val activity: String? = null,
+    val taskId: String = "",
 ) {
     companion object {
         fun parse(line: String, chat: UUID? = null): MuseChatRow? {
@@ -84,6 +105,9 @@ data class MuseChatRow(
                 replyTo = fields.string("reply_to_message_id") ?: fields.string("parent_message_id") ?: "",
                 text = fields.string("display_text") ?: fields.string("content") ?: fields.string("text") ?: "",
                 ready = fields.boolean("display_text_ready") ?: true,
+                status = fields.string("status") ?: "",
+                activity = fields.string("activity_code"),
+                taskId = fields.string("task_id") ?: "",
             )
         }
     }
@@ -94,6 +118,8 @@ data class MuseChatRow(
  * parent once the note is acknowledged. A reply arrives whole (`message.assistant`, ready) or in pieces
  * (`delta.message_start`, `delta.text_append`..., `delta.message_done`); rows that come before the acknowledgement
  * wait for it. Each finished reply is handed out once.
+ *
+ * [working] follows Muse's own reports on the task (`agent.status`, `task.status`), as the SDK's `MuseTurn` reads them.
  */
 class MuseChatTurn {
     private class Piece(var replyTo: String = "", val text: StringBuilder = StringBuilder())
@@ -107,6 +133,17 @@ class MuseChatTurn {
     private val spoken = HashSet<String>()
     private val early = ArrayDeque<MuseChatRow>()
     private val pieces = HashMap<String, Piece>()
+    private val tasks = HashSet<String>()
+    private var busy = false
+
+    /** Muse still owes something: its first answer, or the rest of a job it is doing. */
+    var working = true
+        private set
+
+    /** Muse called one of the phone's tools: what it said before that was not its last word. */
+    fun acting() {
+        working = true
+    }
 
     /** The replies that finished before the acknowledgement came. */
     fun acknowledged(ack: MuseChatAck): List<String> {
@@ -147,15 +184,44 @@ class MuseChatTurn {
                 spoken += row.messageId
                 pieces.remove(row.messageId)
                 _replies += text
+                working = busy
                 return text
+            }
+            "agent.status", "task.status" -> {
+                if (ours(row.replyTo) || row.replyTo in spoken) report(row, ack)
+                return null
             }
             else -> return null
         }
     }
 
+    private fun report(row: MuseChatRow, ack: MuseChatAck) {
+        val over = row.status in TASK_OVER
+        var finished = false
+        if (row.event == "task.status") {
+            // The end of a task this turn never saw start, and that does not name this turn, is an earlier turn's.
+            val linked = row.replyTo.isNotEmpty() && (row.replyTo == ack.noteId || row.replyTo == ack.parentId || row.replyTo in spoken)
+            if (over && row.taskId !in tasks && !linked) return
+            if (row.status == "running" && row.taskId.isNotEmpty()) tasks += row.taskId
+            if (over) tasks -= row.taskId
+            finished = over && tasks.isEmpty()
+        }
+        busy = when {
+            tasks.isNotEmpty() -> true
+            finished -> false
+            row.activity != null -> row.activity !in IDLE && row.activity !in TASK_OVER
+            row.status.isNotEmpty() -> row.status !in IDLE && !over
+            else -> busy
+        }
+        // Idle before the first answer says nothing yet: Muse may not have started.
+        working = busy || (_replies.isEmpty() && !finished)
+    }
+
     companion object {
         /** Rows kept while the acknowledgement is on its way; a busy conversation has more, and those are someone else's. */
         const val EARLY_ROWS = 64
+        private val IDLE = setOf("", "idle", "online")
+        private val TASK_OVER = setOf("completed", "failed", "errored", "cancelled", "canceled")
     }
 }
 

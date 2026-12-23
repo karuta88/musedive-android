@@ -10,8 +10,8 @@ answers with `link.result`.
 - **Authentication**: the gadget link itself (Noise XX handshake with the pairing record's node key and access
   token). There is no other way in: no exported activity, service or broadcast accepts commands.
 - **Compatibility**: names, parameter names, defaults and timeouts are those of MuseDive for iPhone, so Muse
-  instructions written for the iPhone keep working. Android-only additions are optional result keys. No breaking
-  change so far.
+  instructions written for the iPhone keep working. Android-only additions are optional result keys and one
+  extra tool, `chat.send_text`. No breaking change so far.
 - **Coordinates** are dp with (0, 0) at the top-left of the whole display (status bar included).
 - **Result shape**: `{"ok": true, "payload": {…}}` or `{"ok": false, "error": "…", "payload": {…}}`. Results stay
   inside Muse's 256 KiB control budget (`LinkResult`).
@@ -123,3 +123,34 @@ Payload: `ready`, `platform: "android"`, `sdk_int`, `accessibility_enabled`, `sc
 ### `device.guide` (15 s)
 
 Payload: `format: "markdown"`, `guide`: how to see and operate apps on this phone (`core/link/DeviceGuide.kt`).
+
+### `chat.send_text` (120 s, Android only)
+
+Gives a task in writing to the Muse in this phone's own MuseDive chat, the chat a spoken turn goes to. That Muse
+operates the phone with the tools above; its replies are spoken and shown on the phone and returned to the caller.
+Param: `text` (required, sent as written, up to 2000 characters).
+
+| Payload | Meaning |
+|---|---|
+| `sent` | Muse has the message, or may have it. Never send it again when this is true: the task could be done twice |
+| `finished` | Muse said its last word. False when it was still working as the time ran out (or was stopped, or stayed silent) |
+| `reply_count`, `replies` | Each finished reply so far, in order |
+
+- **When it answers**: 4 s after Muse's last word. A reply is not the last word while phone tools run or were called
+  after it, or while Muse reports the task as running (`agent.status`, `task.status`). After 60 s without any sign
+  from Muse the turn is given up. The answer always leaves within 110 s, before the 120 s timeout; a longer job then
+  has `finished: false` and goes on, and its later replies are only spoken and shown (followed for 5 minutes).
+- **Not queued**: it runs beside the phone-command queue, because the turn's Muse calls `phone.*` while it answers.
+- **One turn at a time**: it is refused while another turn waits for Muse. It is meant for other chats; from inside the
+  MuseDive chat Muse should call the phone tools directly.
+- **The owner comes first**: a talk press, a message typed on the home screen, Pause or Stop ends the turn at once, its
+  speech included. The accessibility service is not needed
+  to send, but the phone tools the turn uses check it, the blocked apps and the pause as always.
+
+| Error | When |
+|---|---|
+| `chat.send_text requires text`, `chat.send_text text is too long (max 2000 characters)` | Nothing was sent |
+| `paused by the owner`, `MuseDive is not connected to Muse` | Nothing was sent |
+| `a voice turn is already in progress`, `a text turn is already in progress` | Nothing was sent; try again later |
+| `stopped by the owner`, `interrupted: the owner started another turn` | The turn was ended early (with payload) |
+| `chat.send_text failed: <why>` | The chat could not be opened, or Muse refused or did not confirm the message (with payload) |

@@ -116,6 +116,19 @@ class HomeModelTest {
         assertEquals(Primary.SETUP, HomeModel.of(ready.copy(essentials = false, paused = true)).primary)
     }
 
+    @Test
+    fun writingNeedsTheLinkAndConsentButNoMicrophone() {
+        assertTrue(ready.writable)
+        assertTrue(ready.copy(microphone = false).writable)
+        assertTrue("a new turn may start while Muse answers", ready.copy(talk = TalkPhase.ANSWERING, working = true).writable)
+        assertTrue("typing may go on while the link comes back", ready.copy(link = Link.Retrying("timeout")).writable)
+        assertFalse(ready.copy(talk = TalkPhase.LISTENING).writable)
+        assertFalse(ready.copy(paused = true).writable)
+        assertFalse(ready.copy(running = false, link = Link.Off).writable)
+        assertFalse(ready.copy(link = Link.PairAgain).writable)
+        assertFalse(ready.copy(essentials = false).writable)
+    }
+
     @Test fun noMicRoutesToSetupButDoesNotHideStop() {
         val silent = ready.copy(microphone = false)
         assertEquals(Primary.SETUP, HomeModel.of(silent).primary)

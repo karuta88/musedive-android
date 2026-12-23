@@ -19,12 +19,15 @@ import gg.neighbor.musedive.AppStatus
 import gg.neighbor.musedive.BuildConfig
 import gg.neighbor.musedive.a11y.AccessibilityPhone
 import gg.neighbor.musedive.a11y.AndroidClock
+import gg.neighbor.musedive.core.command.CommandTrace
 import gg.neighbor.musedive.core.command.OwnerPolicy
 import gg.neighbor.musedive.core.command.PhoneDispatcher
 import gg.neighbor.musedive.core.link.DefaultNetwork
 import gg.neighbor.musedive.core.link.GadgetConnection
 import gg.neighbor.musedive.core.link.GadgetTools
 import gg.neighbor.musedive.core.link.LinkState
+import gg.neighbor.musedive.core.muse.boolean
+import gg.neighbor.musedive.core.muse.string
 import gg.neighbor.musedive.cue.Notifications
 import gg.neighbor.musedive.cue.WorkNotifier
 import gg.neighbor.musedive.museDive
@@ -42,6 +45,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
 
 /**
  * Holds the gadget link to the owner's Muse while the owner has pressed Start (DESIGN.md 12): the connection with
@@ -85,7 +89,7 @@ class MuseLinkService : Service() {
         scope.launch {
             combine(app.prefs.policy, app.prefs.agreed) { policy, agreed -> policy.paused || !agreed }
                 .distinctUntilChanged()
-                .collect { paused -> if (paused) dispatcher.stopAll() }
+                .collect { paused -> if (paused) stopWork() }
         }
         scope.launch {
             while (isActive) {
@@ -99,10 +103,10 @@ class MuseLinkService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_PAUSE -> app.prefs.setPaused(true).also { dispatcher.stopAll() }
+            ACTION_PAUSE -> app.prefs.setPaused(true).also { stopWork() }
             ACTION_RESUME -> app.prefs.setPaused(false)
             ACTION_STOP_WORK -> {
-                dispatcher.stopAll()
+                stopWork()
                 work.stopped()
             }
             ACTION_QUIT -> {
@@ -176,7 +180,7 @@ class MuseLinkService : Service() {
                 http = OkHttpMuseHttp(),
                 sockets = OkHttpSockets(),
                 appVersion = BuildConfig.VERSION_NAME,
-                onInvoke = dispatcher::handle,
+                onInvoke = ::invoke,
                 onState = ::onLinkState,
                 onRecordChanged = app.pairing::save,
             )
@@ -192,6 +196,26 @@ class MuseLinkService : Service() {
             app.status.link.value = AppStatus.Link.PairAgain
             app.pairing.paired.first { it }
         }
+    }
+
+    /**
+     * `chat.send_text` bypasses the phone-command queue: it starts a chat turn, and that turn's Muse calls phone
+     * commands while it runs. Queued behind the turn, they would time out waiting for it to end.
+     */
+    private suspend fun invoke(command: String, params: JsonObject): JsonObject {
+        if (command != GadgetTools.SEND_TEXT) return dispatcher.handle(command, params)
+        val arrived = AndroidClock.nowMs()
+        val result = talk.sendTextFromMuse(params)
+        val ok = result.boolean("ok") == true
+        app.status.trace.note(CommandTrace.Entry(command, ok, CommandTrace.code(if (ok) null else result.string("error")),
+            AndroidClock.nowMs() - arrived, arrived))
+        return result
+    }
+
+    /** What Muse is doing here ends: the phone commands, the turn with the owner, and its speech. */
+    private fun stopWork() {
+        dispatcher.stopAll()
+        talk.stop()
     }
 
     private fun onLinkState(state: LinkState) {

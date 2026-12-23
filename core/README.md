@@ -21,9 +21,11 @@ Package `gg.neighbor.musedive.core` (see `docs/DESIGN.md` sections 3 to 5):
 | `muse/MuseVoice.kt` | Voice note body, chat ack/rows, turn bookkeeping, end-of-speech detection |
 | `link/GadgetSession.kt`, `SideStreams.kt` | One gadget connection: handshake, `link.register`, `link.invoke` → `link.result`, uploads and reply streams |
 | `link/GadgetConnection.kt` | `/fetch_vms`, token refresh, VM choice, reconnect with backoff |
-| `link/GadgetTools.kt`, `DeviceGuide.kt` | `commands_v2` (same names and parameters as the iPhone) and the `device.guide` Markdown |
+| `link/GadgetTools.kt`, `DeviceGuide.kt` | `commands_v2` (same names and parameters as the iPhone, plus `chat.send_text`) and the `device.guide` Markdown |
 | `link/MuseApi.kt`, `LinkResult.kt`, `UploadForm.kt` | REST requests and replies, register params; result budget; `/fs/upload` body |
-| `link/VoiceTurn.kt` | A spoken turn over the session (`/chat/subscribe`, `/chat/stream`) |
+| `link/VoiceTurn.kt` | A spoken or written turn over the session (`/chat/subscribe`, `/chat/stream`) |
+| `link/TurnSlot.kt` | One turn at a time, the owner first; what Pause and Stop end, speech included |
+| `link/TextTurn.kt`, `ToolCalls.kt` | `chat.send_text`: what its caller is told, and when; Muse's tool calls on the link |
 | `link/LinkInterfaces.kt` | What the app implements: `LinkSocket`, `LinkSocketFactory`, `MuseHttp` |
 | `pairing/PairingFile.kt` | Import of the Mac script's `muse-pairing.json` |
 | `pairing/PairingCheck.kt` | Checks a pairing with Muse before it is saved; keeps tokens rotated during the check |

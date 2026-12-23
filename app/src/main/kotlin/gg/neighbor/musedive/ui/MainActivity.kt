@@ -84,8 +84,11 @@ private fun Root(resumes: Int) {
                 screen = Screen.HOME
             })
         }
-        Screen.HOME -> HomeScreen(setup, onDetails = { screen = Screen.DETAILS },
-            onSetup = { screen = Screen.SETUP }, onPair = openPair)
+        // Kept while the owner looks at Details, so words typed but not sent are still there.
+        Screen.HOME -> holder.SaveableStateProvider("home") {
+            HomeScreen(setup, onDetails = { screen = Screen.DETAILS },
+                onSetup = { screen = Screen.SETUP }, onPair = openPair)
+        }
         Screen.DETAILS -> DetailsScreen(setup, onBack = { screen = Screen.HOME },
             onPair = openPair, onSetup = { screen = Screen.SETUP })
         Screen.PAIRING -> PairingScreen(onBack = { screen = returnTo })

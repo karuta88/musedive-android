@@ -67,6 +67,8 @@ class GadgetSession(
     @Volatile var isRegistered = false
         private set
 
+    val toolCalls = ToolCalls()
+
     suspend fun run(): Outcome = coroutineScope {
         val invokes = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[Job]))
         try {
@@ -270,7 +272,9 @@ class GadgetSession(
             invokes.launch { sendResult(invokeId, LinkResult.error("command must be a string")) }
             return
         }
+        toolCalls.began(command)
         if (command == "device.guide") {
+            toolCalls.ended(command)
             invokes.launch {
                 sendResult(invokeId, LinkResult.ok(buildJsonObject {
                     put("format", JsonPrimitive("markdown"))
@@ -289,6 +293,8 @@ class GadgetSession(
                 throw e
             } catch (e: Exception) {
                 LinkResult.error(e.message ?: "command failed")
+            } finally {
+                toolCalls.ended(command)
             }
             sendResult(invokeId, result)
         }

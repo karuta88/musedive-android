@@ -84,7 +84,7 @@ file-by-file lists, kept current, are in [core/README.md](../core/README.md) and
 - `link/` `GadgetSession.kt` (handshake → control stream → `link.register` → invoke loop), `GadgetConnection.kt`
   (backoff, 401 refresh, outcomes), `GadgetTools.kt` (`commands_v2` definitions), `DeviceGuide.kt`, `MuseApi.kt`
   (REST requests and replies), `LinkResult.kt` (result shapes and the 256 KiB budget), `SideStreams.kt`,
-  `VoiceTurn.kt`, `UploadForm.kt` (multipart body for `/fs/upload`), `LinkInterfaces.kt` (`LinkSocket`, `MuseHttp`).
+  `VoiceTurn.kt`, `TextTurn.kt` and `ToolCalls.kt` (`chat.send_text`), `TurnSlot.kt` (one turn at a time), `UploadForm.kt` (multipart body for `/fs/upload`), `LinkInterfaces.kt` (`LinkSocket`, `MuseHttp`).
 - `pairing/` `PairingResponder.kt` (the BLE message state machine of `Scripts/muse-pair.swift`, without
   CoreBluetooth), `PairingFile.kt` (parse and validate an imported file), `PairingCheck.kt` (check a pairing with
   Muse before saving it).
@@ -108,7 +108,7 @@ file-by-file lists, kept current, are in [core/README.md](../core/README.md) and
   `ACTION_ASSIST` entry).
 - `pairing/` `PairingImport.kt` (Storage Access Framework), `BlePairingPeripheral.kt`.
 - `cue/` `Notifications.kt` (channels), `WorkNotifier.kt`, `Tones.kt`.
-- `ui/` `MainActivity.kt`, `Onboarding.kt`, `HomeScreen.kt`, `DetailsScreen.kt`, `PairingScreen.kt`,
+- `ui/` `MainActivity.kt`, `Onboarding.kt`, `HomeScreen.kt`, `MessageField.kt`, `DetailsScreen.kt`, `PairingScreen.kt`,
   `SetupState.kt`, `Widgets.kt` (Compose).
 - `AppPrefs.kt` (pause, blocked apps, disclosure, "should run"), `MuseDiveApp.kt` (shared status).
 
@@ -329,6 +329,7 @@ control budget. Screenshots only when `phone.screen` asks for an image or `camer
 | **MUSE Quick Settings tile** | Show or hide the avatar without starting a voice turn or stopping the link | `TalkTileService`; `StatusBarManager.requestAddTileService` offers it in onboarding (API 33) |
 | **Notification action "Talk"** | Always present while ready | Action on the foreground-service notification |
 | **Assist app** (optional) | Long-press power/home, familiar | The exported `AssistEntry` alias of `TalkActivity` handles `android.intent.action.ASSIST` (it acts only while MuseDive holds the assistant role and the link has not been quit); the owner picks MuseDive in Settings → Default apps → Digital assistant (the assistant role cannot be requested by dialog). Whether an `ACTION_ASSIST` activity alone qualifies is checked on the emulator first; if a full `VoiceInteractionService` is required, this trigger moves to a later milestone. |
+| **Text field on the home screen** | Asking where speaking is no option; needs no microphone | `MessageField`; starts a written turn (8.4) |
 
 Press rules follow the iPhone's round button (it stays on the current screen, one press): idle → start
 listening; listening → send now; Muse working → start another turn ("say more"), without stopping Muse's work;
@@ -360,6 +361,24 @@ Android only lets a foreground service use the microphone if it was started whil
    device locale; markdown stripped with `FinishNotice.message` rules) with `GAIN_TRANSIENT_MAY_DUCK`.
 5. The turn ends 4 s after the last reply or 60 s without one (`replyTimeout`, `settleAfterReply`). Muse's
    `phone.*` calls during the turn run normally; recording never overlaps them.
+
+### 8.4 A written turn
+
+`chat.send_text` (Android only) lets a Muse in another chat hand this phone's chat a task in writing. `TextTurn` sends
+it over the same session and side chat as a spoken turn, without the microphone; the replies are spoken, shown and
+returned. Differences from 8.3:
+- It ends when Muse is done, not 4 s after its first reply: "opening it now" is followed by minutes of tool calls, and
+  the caller needs the outcome. `VoiceTurn` watches the link's tool calls (`ToolCalls`) and Muse's `agent.status` and
+  `task.status` rows, as the SDK's `MuseTurn` does.
+- The caller hears back within the tool's timeout in any case; the turn goes on without it.
+- There is one turn at a time (`TurnSlot`). The owner's talk press ends a written turn, also when only its speech is
+  left. Pause and Stop end any turn, spoken or written: listening stops without sending, and a reply that comes later
+  is neither shown nor spoken.
+
+The owner starts the same turn from the home screen's text field. It takes the place of the turn before, as a talk
+press does. The field shows while the link runs, and can send once the link is up. Words that never reached Muse come
+back to the field (`AppStatus.unsent`), also when Pause, Stop or a new turn cut theirs short; when Muse may have them, a notice says so and sending again is left to the owner.
+With the keyboard open, the large Stop key at the bottom (it ends the link) is hidden, so it is not hit by mistake.
 
 ## 9. Working and finished cues
 
